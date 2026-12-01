@@ -119,7 +119,7 @@ function schedule(){
   <div class="switch-row"><div><b>后台定时签到</b><span>关闭网页后继续运行</span></div><button class="switch ${s.scheduler_enabled?'on':''}" data-action="toggle-scheduler" aria-label="切换自动签到" aria-pressed="${s.scheduler_enabled}"></button></div></section>`;
 }
 function statusBadge(status){return `<span class="status-badge ${esc(status)}">${status==='success'||status==='already_checked'?icon('checkplain'):status==='manual_required'||status==='failed'?icon('warning'):''}${labels[status]||esc(status)}</span>`;}
-function accountRows(accounts){if(!accounts.length)return `<tr><td colspan="7" class="empty-row"><div class="empty-state"><div class="empty-illustration">${icon('users')}</div><b>${state.query||state.filter!=='all'?'没有匹配的账号':'把常用站点，连接到这里。'}</b><p>${state.query||state.filter!=='all'?'更换关键词或平台筛选，查看其他账号。':'添加你的第一个账号，让签到、余额与运行记录集中呈现。'}</p>${state.query||state.filter!=='all'?'':`<button class="button primary small" data-action="add">${icon('plus')}添加第一个账号</button>`}</div></td></tr>`;return accounts.map(a=>`<tr><td><div class="account-name"><span class="provider-badge ${a.provider==='anyrouter'?'any':a.provider==='agentrouter'?'agent':'custom'}">${esc((allProviders().find(p=>p.id===a.provider)?.name||a.provider).slice(0,1))}</span><div>${esc(a.name)}<small>${providerName(a.provider)}</small></div></div></td><td>${statusBadge(a.status)}</td><td class="balance">${money(a.balance,a.currency)}</td><td class="hide-mobile">${timeLabel(a.last_run)}</td><td class="hide-medium">${a.enabled?runTimeMarkup(a.next_run):'自动运行已关闭'}</td><td class="hide-medium">${authLabel(a)}</td><td><div class="row-actions"><button class="icon-button" data-action="run" data-id="${a.id}" title="立即运行" aria-label="运行 ${esc(a.name)}" ${['running','queued'].includes(a.status)?'disabled':''}>${['running','queued'].includes(a.status)?'<i class="inline-spinner"></i>':icon('play')}</button>${a.auth_mode==='session'?`<button class="icon-button" data-action="relogin" data-id="${a.id}" title="重新填写凭据" aria-label="重新填写 ${esc(a.name)} 的凭据">${icon('refresh')}</button>`:''}<button class="icon-button" data-action="edit" data-id="${a.id}" title="编辑账号" aria-label="编辑 ${esc(a.name)}">${icon('dots')}</button></div></td></tr>`).join('');}
+function accountRows(accounts){if(!accounts.length)return `<tr><td colspan="7" class="empty-row"><div class="empty-state"><div class="empty-illustration">${icon('users')}</div><b>${state.query||state.filter!=='all'?'没有匹配的账号':'把常用站点，连接到这里。'}</b><p>${state.query||state.filter!=='all'?'更换关键词或平台筛选，查看其他账号。':'添加你的第一个账号，让签到、余额与运行记录集中呈现。'}</p>${state.query||state.filter!=='all'?'':`<button class="button primary small" data-action="add">${icon('plus')}添加第一个账号</button>`}</div></td></tr>`;return accounts.map(a=>`<tr><td><div class="account-name"><span class="provider-badge ${a.provider==='anyrouter'?'any':a.provider==='agentrouter'?'agent':'custom'}">${esc((allProviders().find(p=>p.id===a.provider)?.name||a.provider).slice(0,1))}</span><div>${esc(a.name)}<small>${providerName(a.provider)}</small></div></div></td><td>${statusBadge(a.status)}</td><td class="balance">${money(a.balance,a.currency)}</td><td class="hide-mobile">${timeLabel(a.last_run)}</td><td class="hide-medium">${a.enabled?runTimeMarkup(a.next_run):'自动运行已关闭'}</td><td class="hide-medium">${authLabel(a)}</td><td><div class="row-actions"><button class="icon-button" data-action="run" data-id="${a.id}" title="立即运行" aria-label="运行 ${esc(a.name)}" ${['running','queued'].includes(a.status)?'disabled':''}>${['running','queued'].includes(a.status)?'<i class="inline-spinner"></i>':icon('play')}</button>${a.auth_mode==='session'?`<button class="icon-button" data-action="relogin" data-id="${a.id}" title="${['anyrouter','agentrouter'].includes(a.provider)?'设置本站账号密码':'重新填写凭据'}" aria-label="${['anyrouter','agentrouter'].includes(a.provider)?'设置':'重新填写'} ${esc(a.name)} 的${['anyrouter','agentrouter'].includes(a.provider)?'本站账号密码':'凭据'}">${icon('refresh')}</button>`:''}<button class="icon-button" data-action="edit" data-id="${a.id}" title="编辑账号" aria-label="编辑 ${esc(a.name)}">${icon('dots')}</button></div></td></tr>`).join('');}
 function filteredAccounts(){let accounts=state.data.accounts;if(state.filter!=='all')accounts=accounts.filter(a=>a.provider===state.filter);if(state.query)accounts=accounts.filter(a=>a.name.toLowerCase().includes(state.query.toLowerCase()));return accounts;}
 function accountsPanel(overview=false){
  const accounts=overview?state.data.accounts:filteredAccounts(),scrollable=overview&&accounts.length>5;
@@ -205,14 +205,18 @@ function closeModal(){
   state.targetProvider=null;
 }
 function accountMethod(account){return account.auth_mode==='password'?'password':'session';}
-function eligibleProviders(){return providers().filter(p=>(!state.targetProvider||p.id===state.targetProvider)&&(p.login_methods||[]).includes(state.loginMethod));}
+function builtinPasswordOnly(provider){return !!provider&&!provider.custom&&['anyrouter','agentrouter'].includes(provider.id);}
+function credentialMethods(provider){return builtinPasswordOnly(provider)?['password']:(provider?.login_methods||[]).filter(method=>['password','session'].includes(method));}
+function selectedAccountProvider(){return providers().find(provider=>provider.id===(state.editing?.provider||state.selectedProviders[0]||state.targetProvider));}
+function eligibleProviders(){return providers().filter(p=>(!state.targetProvider||p.id===state.targetProvider)&&credentialMethods(p).includes(state.loginMethod));}
 function accountModal(account=null,_previousAccount=null,targetProvider=null){
   state.editing=account;
   state.targetProvider=targetProvider;
   state.reauth=false;
-  state.loginMethod=account?accountMethod(account):'session';
+  const initialProvider=providers().find(provider=>provider.id===(account?.provider||targetProvider||'anyrouter'))||providers()[0];
+  state.loginMethod=builtinPasswordOnly(initialProvider)?'password':account?accountMethod(account):initialProvider?.preferred_auth_mode||'session';
   state.selectedProviders=targetProvider?[targetProvider]:[];
-  modal(`<div class="modal-head"><div><h2>${account?'编辑账号':'添加账号'}</h2><p>${account?'凭据已加密保存，留空保留；替换时请填写同一站点账号。':'选择站点，填写凭据后直接保存。首次运行时核对登录状态并更新余额。'}</p></div><button class="icon-button" data-action="close" aria-label="关闭">${icon('x')}</button></div>
+  modal(`<div class="modal-head"><div><h2>${account?'编辑账号':'添加账号'}</h2><p>${account?(account.auth_mode==='session'&&builtinPasswordOnly(initialProvider)?'原登录状态会保留；填写完整的本站账号密码后切换。':'凭据已加密保存，留空保留；替换时请填写同一站点账号。'):'选择站点，填写凭据后直接保存。首次运行时核对登录状态并更新余额。'}</p></div><button class="icon-button" data-action="close" aria-label="关闭">${icon('x')}</button></div>
   <form id="account-form" novalidate>
     <div class="account-form-body">
     <div class="form-errors-summary" role="alert" hidden></div>
@@ -222,7 +226,7 @@ function accountModal(account=null,_previousAccount=null,targetProvider=null){
     ${account?`<div class="settings-line account-auto-setting"><div><b>此账号自动运行</b><p>暂停后仍可手动签到，已保存的凭据会保留。</p></div><button type="button" class="switch ${account.enabled?'on':''}" data-action="toggle-account-enabled" data-id="${account.id}" aria-label="切换此账号自动运行" aria-pressed="${account.enabled}"></button></div>`:''}
     ${account?`<div class="account-tools"><button type="button" class="button secondary small" data-action="run" data-id="${account.id}">${icon('play')}立即运行</button></div>`:''}
     <details id="account-advanced" class="account-advanced"><summary>执行间隔与网络代理 <span>默认每 ${(account?.interval_hours||6)} 小时</span></summary><div class="account-advanced-content"><div class="field"><label for="account-interval">执行间隔</label><select id="account-interval" name="interval_hours">${Array.from(new Set([1,3,6,12,24,(account?.interval_hours||6)])).sort((a,b)=>a-b).map(h=>`<option value="${h}" ${(account?.interval_hours||6)===h?'selected':''}>每 ${h} 小时</option>`).join('')}</select></div>${proxyFields(account?.proxy)}</div></details>
-    <div class="credential-security-note">${icon('shield')}凭据加密保存在你部署的服务器。首次运行时核对登录状态并更新余额。</div>
+    <div class="credential-security-note">${icon('shield')}<span id="credential-security-text">凭据加密保存在你部署的服务器。</span></div>
     </div>
     <div class="modal-actions">${account?`<button type="button" class="button ghost danger push-left" data-action="delete" data-id="${account.id}">删除账号</button>`:''}<button type="button" class="button secondary" data-action="close">取消</button><button class="button primary" type="submit" id="account-submit"></button></div>
   </form>`);
@@ -296,7 +300,7 @@ function syncMethod(){
     b.classList.toggle('active',b.dataset.method===state.loginMethod);
     b.setAttribute('aria-pressed',String(b.dataset.method===state.loginMethod));
     const candidates=providers().filter(p=>state.editing?p.id===state.editing.provider:state.targetProvider?p.id===state.targetProvider:true);
-    b.disabled=!candidates.some(p=>(p.login_methods||[]).includes(b.dataset.method));
+    b.disabled=!candidates.some(p=>credentialMethods(p).includes(b.dataset.method));
   });
   platformPicker();
   credentialFields(state.loginMethod,!!state.editing&&!state.reauth);
@@ -308,14 +312,19 @@ function credentialFields(method,editing=false){
   const f=$('#credentials');if(!f)return;
   const preserve=editing&&accountMethod(state.editing)===method;
   if(method==='password'){
-    f.innerHTML=`<div class="form-grid credential-inputs"><div class="field"><label id="credential-login-label">用户名或邮箱</label><input name="email" type="text" maxlength="200" placeholder="${preserve?'留空则保留已保存的账号':'本站用户名或邮箱'}" ${preserve?'':'required'} autocomplete="username"></div><div class="field"><label>登录密码</label><input name="password" type="password" maxlength="300" placeholder="${preserve?'留空则保留已保存的密码':'本站登录密码'}" ${preserve?'':'required'} autocomplete="new-password"></div></div><p id="credential-provider-hint" class="credential-provider-hint"></p>`;
+    const legacy=builtinPasswordOnly(selectedAccountProvider())&&state.editing?.auth_mode==='session';
+    f.innerHTML=`${legacy?'<p id="legacy-credential-hint" class="field-help">此账号仍保留原来的登录状态。填写同一本站账号与密码后切换为账号密码方式；取消不会修改原凭据。</p>':''}<div class="form-grid credential-inputs"><div class="field"><label id="credential-login-label">用户名或邮箱</label><input name="email" type="text" maxlength="200" placeholder="${preserve?'留空则保留已保存的账号':'本站用户名或邮箱'}" ${preserve?'':'required'} autocomplete="username"></div><div class="field"><label>登录密码</label><input name="password" type="password" maxlength="300" placeholder="${preserve?'留空则保留已保存的密码':'本站登录密码'}" ${preserve?'':'required'} autocomplete="new-password"></div></div><p id="credential-provider-hint" class="credential-provider-hint"></p>`;
     return;
   }
   f.innerHTML=`<div class="form-grid credential-inputs"><div class="field"><label id="credential-session-label">Session Cookie</label><input name="session" type="password" maxlength="32000" placeholder="${preserve?'留空则保留已保存的 Session':'本站 session Cookie 原值'}" ${preserve?'':'required'} autocomplete="off"></div><div class="field"><label id="credential-user-label">站内用户 ID</label><input name="api_user" ${preserve?'':'required'} maxlength="100" inputmode="numeric" pattern="[1-9][0-9]*" placeholder="${preserve?'留空则保留已保存的 ID':'本站 user 中的 id'}" autocomplete="off"></div></div><p id="credential-provider-hint" class="credential-provider-hint"></p><details class="credential-help" id="credential-help"><summary id="credential-help-summary">如何获取 Session 和用户 ID</summary><p id="credential-help-instructions"></p><a id="credential-site-link" class="panel-link" target="_blank" rel="noopener noreferrer">打开站点登录页 ${icon('link')}</a></details>`;
 }
 function syncCredentialLabels(){
   if(!$('#account-form'))return;
-  const provider=providers().find(p=>p.id===(state.editing?.provider||state.selectedProviders[0]));
+  const provider=selectedAccountProvider();
+  const passwordOnly=builtinPasswordOnly(provider);
+  const picker=$('.credential-mode-picker');if(picker)picker.hidden=passwordOnly;
+  const sessionMethod=$('[data-method="session"]');if(sessionMethod)sessionMethod.hidden=passwordOnly;
+  const security=$('#credential-security-text');if(security)security.textContent=state.loginMethod==='password'?'本站账号密码加密保存在你部署的服务器，首次运行时登录并查询余额。':'凭据加密保存在你部署的服务器，首次运行时核对登录状态并更新余额。';
   const sub2api=provider?.template?.startsWith('sub2api');
   const login=$('[name="email"]');
   if(login){
@@ -332,7 +341,7 @@ function syncCredentialLabels(){
   const session=$('[name="session"]');
   if(session&&!state.editing)session.placeholder=sub2api?'本站 Local Storage 中 auth_token 的值':'本站 session Cookie 原值';
   const hint=$('#credential-provider-hint');
-  if(hint)hint.textContent=state.loginMethod==='password'?(provider?.id==='agentrouter'?'填写 AgentRouter 站内用户名或邮箱与密码。仅用 GitHub / LinuxDO 登录且未设置本站密码时，请选择 Session。后台运行使用服务器网络，登录和奖励以本站响应为准。':'填写本站账号与密码，后台运行时使用服务器网络登录；验证码或防护无法通过时，请改用 Session。'):provider?.id==='agentrouter'?'AgentRouter：填写后直接保存，运行时更新余额；同步余额不代表已领取登录奖励。':'填写后直接保存，首次运行时核对登录状态并更新余额。';
+  if(hint)hint.textContent=state.loginMethod==='password'?(passwordOnly?`填写 ${provider.name} 本站用户名或邮箱与密码，无需手工复制 Cookie 或用户 ID。后台运行时使用服务器网络登录，签到与奖励以原站响应为准。仅用 GitHub / LinuxDO 登录且未设置本站密码时，请先在原站设置本站密码，不要填写第三方账号密码。验证码或二次验证可能需要先在原站处理。`:'填写本站账号与密码，后台运行时使用服务器网络登录；验证码或防护无法通过时，可使用此站点支持的 Session 方式。'):provider?.id==='agentrouter'?'AgentRouter：填写后直接保存，运行时查询余额；同步余额不代表已领取登录奖励。':'填写后直接保存，首次运行时核对登录状态并更新余额。';
   const instructions=$('#credential-help-instructions');
   if(instructions)instructions.textContent=sub2api?'先在本站登录。在开发者工具 Application → Local Storage 复制 auth_token，在 user 中查看 id。请填写登录 Token，不是模型 API Key。':'先在本站登录。在开发者工具 Application → Cookies 复制 session 的原值，在 Local Storage → user 中查看 id。只填字段值，不粘贴整段 Cookie 请求头。';
   const summary=$('#credential-help-summary');if(summary)summary.textContent=sub2api?'如何获取登录 Token 和用户 ID':'如何获取 Session 和用户 ID';
@@ -590,7 +599,7 @@ async function submitAccountImport(form,step='preview'){
 }
 function downloadAccountTemplate(){
   const sample={format:'checkin-assistant-accounts',version:1,exported_at:new Date().toISOString(),providers:[],accounts:[
-    {name:'AnyRouter · 示例',provider:'anyrouter',auth_mode:'session',enabled:false,interval_hours:6,credentials:{session:'replace-with-session-cookie-value',api_user:'123',proxy:{mode:'default'}}},
+    {name:'AnyRouter · 示例',provider:'anyrouter',auth_mode:'password',enabled:false,interval_hours:6,credentials:{email:'your-name-or-email',password:'replace-with-site-password',proxy:{mode:'default'}}},
     {name:'AgentRouter · 示例',provider:'agentrouter',auth_mode:'password',enabled:false,interval_hours:6,credentials:{email:'your-name-or-email',password:'replace-with-site-password',proxy:{mode:'default'}}},
   ]};
   downloadAccountJson(sample,'checkin-assistant-accounts-example.json',true);toast('示例已下载，请替换示例凭据后再导入。');
@@ -641,7 +650,7 @@ document.addEventListener('change',e=>{
   if(e.target.id==='account-export-scope'){if(accountFileTransfer)accountFileTransfer.generation++;clearTransferErrors(accountFileTransfer);syncAccountTransfer(accountFileTransfer);}
   if(e.target.id==='currency-picker'){state.currency=e.target.value;render();}
   if(['proxy_mode','proxy_auth','proxy_server'].includes(e.target.name))syncProxy();
-  if(e.target.name==='provider'&&!state.editing){state.selectedProviders=[e.target.value];updateAccountSubmit();}
+  if(e.target.name==='provider'&&!state.editing){state.selectedProviders=[e.target.value];if(!credentialMethods(selectedAccountProvider()).includes(state.loginMethod)){state.loginMethod=selectedAccountProvider()?.preferred_auth_mode||credentialMethods(selectedAccountProvider())[0]||'password';syncMethod();}else updateAccountSubmit();}
 });
 document.addEventListener('input',e=>{if(e.target.name==='proxy_server')syncProxy();});
 document.addEventListener('input',e=>{if(e.target.id==='account-import-password')invalidateAccountPreview(accountFileTransfer);if(e.target.form?.id==='auth-form')clearAuthErrors(e.target.form);});

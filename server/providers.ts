@@ -96,9 +96,11 @@ function builtin(id: string, display: string, domain: string, overrides: Partial
 
 export const PROVIDERS: Record<string, Provider> = {
   anyrouter: builtin('anyrouter', 'AnyRouter', 'https://anyrouter.top', {
+    template: 'newapi', sign_in_path: '/api/user/checkin', check_in_status: true, preferred_auth_mode: 'password',
     bypass_method: 'waf_cookies', waf_cookie_names: ['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'], oauth_navigation_paths: ['/register', '/login'],
   }),
   agentrouter: builtin('agentrouter', 'AgentRouter', 'https://agentrouter.org', {
+    preferred_auth_mode: 'password',
     sign_in_path: null, logout_path: '/api/user/logout', bypass_method: 'waf_cookies', waf_cookie_names: ['acw_tc'], use_proxy: true,
   }),
 };
@@ -118,7 +120,8 @@ export function providerCatalog(registry: Record<string, Provider> = PROVIDERS):
     template: provider.template, currency: provider.currency, quota_per_unit: provider.quota_per_unit,
     login_path: provider.login_path, sign_in_path: provider.sign_in_path, user_info_path: provider.user_info_path,
     api_user_key: provider.api_user_key, login_api_path: provider.login_api_path,
-    login_methods: [...provider.login_methods], oauth_availability: provider.oauth_availability,
+    login_methods: [...provider.login_methods], preferred_auth_mode: provider.preferred_auth_mode ?? 'session',
+    oauth_availability: provider.oauth_availability,
   }));
 }
 

@@ -15,10 +15,14 @@ export const PASSWORD = 'Isolated-Node-Fixture-2026!';
 export const USERNAME = 'fixture-owner';
 export const SECRETS = {
   any: 'fixture-any-user-browser-session',
+  any_bearer: 'fixture-any-new-password-bearer',
   agent: 'fixture-agent-user-browser-session',
   sub: 'fixture-sub2api-login-token',
   refresh: 'fixture-sub2api-refresh-token',
+  any_password: 'Fixture-Any-Site-Password!',
+  agent_password: 'Fixture-Agent-Site-Password!',
 };
+const SITE_USERS = {any: 'fixture-any-user', agent: 'fixture-agent@example.invalid'};
 
 export async function until(check, description, timeout = 15000) {
   const deadline = Date.now() + timeout;
@@ -81,11 +85,14 @@ export function fixtureProviders(origin) {
   const shared = {active: true, login_methods: ['github', 'linuxdo', 'manual', 'password', 'session'],
     oauth_availability: 'detect_on_login', oauth_navigation_paths: [], waf_cookie_names: [],
     bypass_method: null, use_proxy: false, persist_profile: false, logout_path: null,
-    api_user_key: 'new-api-user', quota_per_unit: 500000, currency: 'USD'};
+    api_user_key: 'new-api-user', quota_per_unit: 500000, currency: 'USD', check_in_status: false};
   return [
     {...shared, name: 'anyrouter', display_name: 'AnyRouter', custom: false, domain: origin,
-      template: 'sign_in', login_path: '/any/login', login_api_path: '/any/login',
-      user_info_path: '/any/user/self', sign_in_path: '/any/sign-in'},
+      template: 'newapi', login_path: '/any/login', login_api_path: '/any/login',
+      user_info_path: '/any/user/self', sign_in_path: '/any/checkin', check_in_status: true},
+    {...shared, name: 'fixture-cookie', display_name: 'New API 本地测试站', custom: true, domain: origin,
+      template: 'newapi', login_path: '/any/login', login_api_path: '/any/login',
+      user_info_path: '/any/user/self', sign_in_path: null},
     {...shared, name: 'agentrouter', display_name: 'AgentRouter', custom: false, domain: origin,
       template: 'balance', login_path: '/agent/login', login_api_path: '/agent/login',
       user_info_path: '/agent/user/self', sign_in_path: null},
@@ -100,6 +107,8 @@ export async function startFixture({host = '127.0.0.1', advertisedHost = '127.0.
     login_posts: {any: 0, agent: 0, sub: 0},
     checkin_posts: {any: 0, agent: 0, sub: 0},
     identity_reads: {any: 0, agent: 0, sub: 0},
+    status_reads: {any: 0},
+    auth_reads: {any_bearer: 0, any_cookie: 0},
     balances: {any: 50, agent: 80, sub: 12.75},
     delays: {any: 0, agent: 0, sub: 0},
     forbidden: [],
@@ -143,13 +152,32 @@ export async function startFixture({host = '127.0.0.1', advertisedHost = '127.0.
       }
       if (url.pathname === `/${group}/login` && request.method === 'POST') {
         state.login_posts[group]++;
-        return json(response, 200, {id: ids[group], ...(bearer ? {token: SECRETS.sub, refresh_token: SECRETS.refresh} : {})},
+        let raw = ''; for await (const chunk of request) raw += chunk;
+        if (raw && !bearer) {
+          const credentials = JSON.parse(raw);
+          if (credentials.username !== SITE_USERS[group] || credentials.password !== SECRETS[`${group}_password`]) {
+            return json(response, 200, {success: false, message: 'Fixture credentials rejected'});
+          }
+          assert.equal(request.headers.authorization, undefined, 'password login never reuses an old Bearer');
+          assert.equal(request.headers.cookie?.includes('session='), undefined, 'password login never reuses a Session');
+          if (group === 'any') return json(response, 200, {success: true, data: {
+            access_token: SECRETS.any_bearer, token_type: 'Bearer', access_expires_at: 1_900_000_000,
+            session: {sid: 'fixture-any-session-metadata', current: true}, user: {id: Number(ids.any)},
+          }});
+        }
+        return json(response, 200, {id: ids[group], ...(bearer ? {token: SECRETS.sub, refresh_token: SECRETS.refresh} :
+          {success: true, data: {id: Number(ids[group]), ...(group === 'agent' ? {checked_in: true} : {})}})},
           bearer ? {} : {'Set-Cookie': `session=${SECRETS[group]}; Path=/${group}; HttpOnly; SameSite=Lax`});
       }
-      const valid = bearer
-        ? request.headers.authorization === `Bearer ${SECRETS.sub}`
-        : request.headers.cookie?.split(';').some(item => item.trim() === `session=${SECRETS[group]}`)
-          && request.headers['new-api-user'] === ids[group];
+      const cookieValid = request.headers.cookie?.split(';').some(item => item.trim() === `session=${SECRETS[group]}`)
+        && request.headers['new-api-user'] === ids[group];
+      const anyBearer = group === 'any' && request.headers.authorization === `Bearer ${SECRETS.any_bearer}`
+        && request.headers['new-api-user'] === ids.any;
+      const valid = bearer ? request.headers.authorization === `Bearer ${SECRETS.sub}` : cookieValid || anyBearer;
+      if (group === 'any' && valid) {
+        state.auth_reads[anyBearer ? 'any_bearer' : 'any_cookie']++;
+        if (anyBearer) assert.ok(!request.headers.cookie?.includes('session='), 'modern Any uses the fresh Bearer without a Cookie');
+      }
       if (url.pathname === `/${group}/user/self` || url.pathname === '/sub/auth/me') {
         state.identity_reads[group]++;
         if (state.delays[group]) {
@@ -162,7 +190,14 @@ export async function startFixture({host = '127.0.0.1', advertisedHost = '127.0.
             used_quota: used[group] * 500000};
         return json(response, 200, bearer ? {code: 0, data} : {success: true, data});
       }
-      if (url.pathname === '/any/sign-in' || url.pathname === '/sub/check-in') {
+      if (url.pathname === '/any/checkin' && request.method === 'GET') {
+        state.status_reads.any++;
+        if (!valid) return json(response, 401, {success: false, message: 'Fixture login required'});
+        assert.match(url.searchParams.get('month') || '', /^\d{4}-\d{2}$/);
+        return json(response, 200, {success: true, data: {stats: {checked_in_today: state.checkin_posts.any > 0,
+          checkin_count: Number(state.checkin_posts.any > 0), total_quota: state.checkin_posts.any > 0 ? 500000 : 0}}});
+      }
+      if (url.pathname === '/any/checkin' || url.pathname === '/sub/check-in') {
         assert.equal(request.method, 'POST');
         if (!valid) return json(response, 401, {success: false});
         state.checkin_posts[group]++;
@@ -268,6 +303,9 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     if (await page.locator('#account-advanced').evaluate(el => el.open) !== open) await page.locator('#account-advanced summary').click();
   };
   const manualDefault = async () => {
+    await visible('#account-form');
+    await page.getByLabel('所属站点', {exact: true}).selectOption('fixture-cookie');
+    await page.locator('[data-method="session"]').click();
     await visible('#account-form [name="session"]');
     await visible('#account-form [name="api_user"]');
     assert.equal(await page.getByLabel('所属站点', {exact: true}).getAttribute('id'), 'account-provider');
@@ -279,12 +317,46 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     assert.equal(await page.locator('#account-submit').innerText(), '保存账号');
     assert.equal(await page.locator('iframe').count(), 0);
   };
+  const passwordDefault = async () => {
+    await visible('#account-form [name="email"]'); await visible('#account-form [name="password"]');
+    assert.equal(await page.locator('#account-form [name="session"],#account-form [name="api_user"]').count(), 0);
+    assert.equal(await page.locator('.credential-mode-picker').isVisible(), false);
+    assert.equal(await page.locator('[data-method="session"]').isVisible(), false);
+    assert.equal(await page.locator('[data-method="password"]').getAttribute('aria-pressed'), 'true');
+    await text('#credential-provider-hint', '无需手工复制');
+    await text('#credential-provider-hint', '先在原站设置本站密码');
+    assert.equal(await page.locator('iframe').count(), 0);
+  };
+  const addPassword = async (provider, name) => {
+    const pagesBefore = context.pages().length, before = await fixtureState();
+    await page.locator('[data-action="add"]').first().click();
+    await page.getByLabel('所属站点', {exact: true}).selectOption(provider);
+    await passwordDefault();
+    await page.locator('#account-form [name="name"]').fill(name);
+    const group = provider === 'agentrouter' ? 'agent' : 'any';
+    await page.locator('#account-form [name="email"]').fill(SITE_USERS[group]);
+    await page.locator('#account-form [name="password"]').fill(SECRETS[`${group}_password`]);
+    assert.equal(await page.locator('#account-form [name="email"]').getAttribute('type'), 'text');
+    await advancedSettings(); await page.locator('#proxy-mode').selectOption('direct'); await advancedSettings(false);
+    await shot(`${group}-password-desktop.png`);
+    if (group === 'any') {
+      await page.setViewportSize({width: 1366, height: 768}); await shot('any-password-laptop.png');
+      await page.setViewportSize({width: 1440, height: 1000});
+    }
+    await page.locator('#account-submit').click(); await page.locator('#modal').waitFor({state: 'hidden'});
+    const account = (await syncApi()).accounts.find(account => account.name === name);
+    assert.equal(account.auth_mode, 'password'); assert.equal(account.balance, null);
+    assert.deepEqual((await fixtureState()).login_posts, before.login_posts, 'saving a password never submits an original-site login');
+    assert.equal(context.pages().length, pagesBefore, 'password entry opens no original-site tab');
+    return account;
+  };
   const addBrowser = async (provider, name) => {
     const pagesBefore = context.pages().length;
     await page.locator('[data-action="add"]').first().click();
-    await manualDefault();
-    await page.locator('#account-form [name="name"]').fill(name);
     await page.getByLabel('所属站点', {exact: true}).selectOption(provider);
+    await page.locator('[data-method="session"]').click();
+    await visible('#account-form [name="session"]');
+    await page.locator('#account-form [name="name"]').fill(name);
     await advancedSettings(); await page.locator('#proxy-mode').selectOption('direct'); await advancedSettings(false);
     assert.equal(context.pages().length, pagesBefore, 'manual form opens no other browser tab');
     await page.locator('#credential-help summary').click();
@@ -438,7 +510,7 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     assert.equal(await page.locator('.quick-panel [data-action="accounts-export"]').isEnabled(), false, 'empty overview cannot export accounts');
     await checkDistribution(state);
 
-    const original = await addBrowser('anyrouter', '手动填写 · AnyRouter');
+    const original = await addBrowser('fixture-cookie', '手动填写 · New API');
     assert.equal((await context.cookies(`${fixtureOrigin}/any/user/self`)).find(cookie => cookie.name === 'session').httpOnly, true);
     state = await syncApi(); assert.equal(state.authorization, null);
     assert.equal(state.runs.length, 0); assert.equal((await fixtureState()).checkin_posts.any, 0);
@@ -459,7 +531,7 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     await page.setViewportSize({width: 1366, height: 768});
     assert.equal(await page.locator('#account-submit').evaluate(el => {const r=el.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight;}), true);
     await shot('manual-entry-laptop.png'); await page.setViewportSize({width: 1440, height: 1000});
-    await page.locator('#account-form [name="name"]').fill('手动填写 · AnyRouter');
+    await page.locator('#account-form [name="name"]').fill('手动填写 · New API');
     await advancedSettings(); await page.locator('#proxy-mode').selectOption('direct'); await advancedSettings(false);
     const requestIds = [];
     await page.route('**/api/accounts/import', async route => {
@@ -478,23 +550,39 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     assert.equal((await syncApi()).accounts.length, 1, 'retry uses the same request and saves one account');
     await page.unroute('**/api/accounts/import');
     state = await syncApi();
-    const any = state.accounts.find(account => account.provider === 'anyrouter');
-    assert.equal(any.balance, null); assert.equal(any.used_quota, null); assert.equal(state.runs.length, 0);
-    assert.equal(any.name, '手动填写 · AnyRouter', 'manual save preserves the chosen note without reading the site username');
-    assert.deepEqual((await fixtureState()).identity_reads, {any: 0, agent: 0, sub: 0}, 'manual save and retry make no site identity request');
+    const manual = state.accounts.find(account => account.provider === 'fixture-cookie');
+    assert.equal(manual.balance, null); assert.equal(manual.used_quota, null); assert.equal(state.runs.length, 0);
     assert.equal(original.isClosed(), false); assert.equal(await original.locator('#site-input').inputValue(), '原站标签页保留');
     assert.ok(!JSON.stringify(state).includes(SECRETS.any));
-    mark('manual credential fields save locally, reject invalid ID format and retain the explicit noopener site link');
+    assert.deepEqual((await fixtureState()).identity_reads, {any: 0, agent: 0, sub: 0}, 'manual saves and lost-reply retries remain local');
+    mark('custom New API manual fields save locally with explicit noopener login and no browser storage');
     mark('lost successful import reply retries with the same request ID and saves no duplicate account');
 
-    const agentOriginal = await addBrowser('agentrouter', '手动填写 · AgentRouter');
-    await text('#credential-provider-hint', '不代表已领取登录奖励');
-    await importManual(SECRETS.agent, '9');
-    assert.equal(agentOriginal.isClosed(), false);
-    state = await syncApi();
-    const agent = state.accounts.find(account => account.provider === 'agentrouter');
-    assert.equal(agent.balance, null); assert.equal(state.runs.length, 0);
-    mark('AgentRouter manual Session save leaves balance unknown and performs no site login or identity query');
+    await api.json(`/api/accounts/${manual.id}`, {method: 'DELETE', body: {}}); await page.evaluate(() => refresh(true));
+
+    const legacyId = (await api.json('/api/accounts', {method: 'POST', body: {name: '旧版 Any 登录状态', provider: 'anyrouter',
+      auth_mode: 'session', session: SECRETS.any, api_user: '7', enabled: false, interval_hours: 12, proxy: {mode: 'direct'}}})).id;
+    await page.evaluate(() => refresh(true)); await page.locator('.nav-item[data-view="accounts"]').click();
+    await page.locator(`[data-action="edit"][data-id="${legacyId}"]`).click(); await passwordDefault();
+    await text('#legacy-credential-hint', '取消不会修改原凭据');
+    await page.locator('#account-submit').click(); await visible('#account-form [name="email"][aria-invalid="true"]');
+    await page.locator('#modal [data-action="close"]').first().click();
+    assert.equal((await syncApi()).accounts.find(account => account.id === legacyId).auth_mode, 'session');
+    await page.locator(`[data-action="edit"][data-id="${legacyId}"]`).click();
+    await page.locator('#account-form [name="email"]').fill(SITE_USERS.any);
+    await page.locator('#account-form [name="password"]').fill(SECRETS.any_password);
+    await page.locator('#account-submit').click(); await page.locator('#modal').waitFor({state: 'hidden'});
+    const converted = (await syncApi()).accounts.find(account => account.id === legacyId);
+    assert.equal(converted.auth_mode, 'password'); assert.equal(converted.enabled, false); assert.equal(converted.interval_hours, 12);
+    await api.json(`/api/accounts/${legacyId}`, {method: 'DELETE', body: {}}); await page.evaluate(() => refresh(true));
+    mark('legacy built-in Session accounts survive cancellation and switch to password only after complete site credentials');
+
+    const any = await addPassword('anyrouter', '账号密码 · AnyRouter');
+    const agent = await addPassword('agentrouter', '账号密码 · AgentRouter');
+    state = await syncApi(); assert.equal(state.runs.length, 0);
+    assert.ok(!Object.values(SECRETS).some(secret => JSON.stringify(state).includes(secret)));
+    mark('AnyRouter and AgentRouter default to site username/password with no manual Session or user ID fields');
+    mark('both built-in password accounts save encrypted credentials without contacting the original site');
 
     const subOriginal = await addBrowser('fixture-sub2api', '手动填写 · Sub2API');
     await text('#credential-help-instructions', 'auth_token');
@@ -510,41 +598,6 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     assert.deepEqual((await fixtureState()).identity_reads, {any: 0, agent: 0, sub: 0}, 'all manual account saves leave identity lookup for the first run');
     assert.equal(subOriginal.isClosed(), false);
     mark('Sub2API manual Token fields save locally and keep the first balance unknown');
-
-    const siteBeforePassword = await fixtureState();
-    await page.locator('[data-action="add"]').first().click(); await manualDefault();
-    await page.locator('[name="provider"]').selectOption('agentrouter');
-    await page.locator('[data-method="password"]').click();
-    assert.equal(await page.locator('#account-form [name="provider"]').inputValue(), 'agentrouter');
-    await text('#credential-login-label', '用户名或邮箱');
-    assert.equal(await page.locator('#account-form [name="email"]').getAttribute('type'), 'text');
-    assert.equal(await page.locator('#account-form [name="session"]').count(), 0);
-    await text('#credential-provider-hint', '服务器网络');
-    await text('#account-submit', '保存账号');
-    await page.locator('#account-form [name="name"]').fill('AgentRouter · 站内密码');
-    await page.locator('#account-form [name="email"]').fill('fixture-agent-user');
-    await page.locator('#account-form [name="password"]').fill('Fixture-Agent-Site-Password!');
-    await advancedSettings(); await page.locator('#proxy-mode').selectOption('direct'); await advancedSettings(false);
-    await shot('agent-password-desktop.png');
-    await page.locator('#account-submit').click(); await page.locator('#modal').waitFor({state: 'hidden'});
-    state = await syncApi();
-    const passwordAccount = state.accounts.find(account => account.name === 'AgentRouter · 站内密码');
-    assert.equal(passwordAccount.auth_mode, 'password'); assert.equal(passwordAccount.balance, null);
-    assert.deepEqual((await fixtureState()).login_posts, siteBeforePassword.login_posts, 'saving a password does not claim or execute login');
-    assert.deepEqual((await fixtureState()).identity_reads, siteBeforePassword.identity_reads, 'saving a password makes no site identity query');
-    assert.ok(!JSON.stringify(state).includes('Fixture-Agent-Site-Password!'));
-    await page.locator('.nav-item[data-view="accounts"]').click();
-    await page.locator(`[data-action="edit"][data-id="${passwordAccount.id}"]`).click();
-    await page.locator('#account-form [name="email"]').fill('fixture-agent-updated');
-    await page.locator('#account-form [name="password"]').fill('Fixture-Agent-Site-Password-Updated!');
-    await page.locator('#account-submit').click(); await page.locator('#modal').waitFor({state: 'hidden'});
-    const updatedPasswordAccount = (await syncApi()).accounts.find(account => account.id === passwordAccount.id);
-    assert.equal(updatedPasswordAccount.auth_mode, 'password'); assert.equal(updatedPasswordAccount.balance, null);
-    assert.deepEqual((await fixtureState()).login_posts, siteBeforePassword.login_posts, 'updating a password does not execute site login');
-    assert.deepEqual((await fixtureState()).identity_reads, siteBeforePassword.identity_reads, 'updating a password does not read the site identity');
-    assert.ok(!JSON.stringify(updatedPasswordAccount).includes('Fixture-Agent-Site-Password-Updated!'));
-    await api.json(`/api/accounts/${passwordAccount.id}`, {method: 'DELETE', body: {}}); await page.evaluate(() => refresh(true));
-    mark('AgentRouter username/password creation and updates save encrypted credentials without site login or identity reads');
 
     await page.locator('.nav-item[data-view="overview"]').click();
     const beforeQuickActions = await syncApi();
@@ -688,6 +741,11 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     const siteBeforeAccountEdit = await fixtureState();
     await page.locator('.nav-item[data-view="accounts"]').click();
     await page.locator(`[data-action="edit"][data-id="${any.id}"]`).click();
+    await passwordDefault();
+    assert.equal(await page.locator('#account-form [name="email"]').inputValue(), '');
+    assert.equal(await page.locator('#account-form [name="password"]').inputValue(), '');
+    assert.equal(await page.locator('#account-form [name="email"]').getAttribute('placeholder'), '留空则保留已保存的账号');
+    assert.equal(await page.locator('#account-form [name="password"]').getAttribute('placeholder'), '留空则保留已保存的密码');
     await page.locator('#account-form [name="name"]').fill('AnyRouter · Node 已编辑');
     await advancedSettings(); await page.locator('#account-interval').selectOption('12');
     await page.locator('[data-action="toggle-account-enabled"]').click();
@@ -696,31 +754,36 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     state = await syncApi();
     const edited = state.accounts.find(account => account.id === any.id);
     assert.equal(edited.name, 'AnyRouter · Node 已编辑'); assert.equal(edited.interval_hours, 12); assert.equal(edited.enabled, false);
-    await page.locator(`[data-action="relogin"][data-id="${any.id}"]`).click();
-    await importManual(SECRETS.any, '7');
+    assert.equal(edited.auth_mode, 'password');
+    await page.locator(`[data-action="edit"][data-id="${any.id}"]`).click();
+    await passwordDefault();
+    await page.locator('#account-form [name="email"]').fill(SITE_USERS.any);
+    await page.locator('#account-form [name="password"]').fill(SECRETS.any_password);
+    await page.locator('#account-submit').click();
+    await page.locator('#modal').waitFor({state: 'hidden'});
     const refilled = (await syncApi()).accounts.find(account => account.id === any.id);
     assert.equal(refilled.name, edited.name); assert.equal(refilled.interval_hours, 12); assert.equal(refilled.enabled, false);
-    assert.equal(refilled.balance, null);
-    assert.deepEqual((await fixtureState()).identity_reads, siteBeforeAccountEdit.identity_reads, 'editing and refilling Session stay local');
-    assert.deepEqual((await fixtureState()).login_posts, siteBeforeAccountEdit.login_posts, 'Session updates make no automatic site login');
+    assert.equal(refilled.auth_mode, 'password'); assert.equal(refilled.balance, null);
+    assert.deepEqual((await fixtureState()).identity_reads, siteBeforeAccountEdit.identity_reads, 'editing and updating password credentials stay local');
+    assert.deepEqual((await fixtureState()).login_posts, siteBeforeAccountEdit.login_posts, 'password updates make no automatic site login');
     await shot('accounts-desktop.png');
-    mark('account editing and Session refilling preserve settings and make no site login or identity reads');
+    mark('password account editing preserves blank credentials and settings; credential updates make no site login or identity reads');
 
     await page.route('**/api/providers/probe', route => route.fulfill({status: 200, contentType: 'application/json',
       body: JSON.stringify({recognized: false, message: 'Isolated probe fixture', domain: 'https://compatible.example.invalid'})}));
     await page.locator('.nav-item[data-view="sites"]').click();
     const pagesBeforeSiteAdd = context.pages().length, siteBeforeTargetedAdd = await fixtureState();
     await page.locator('[data-action="site-account"][data-site="agentrouter"]').click();
-    await visible('#account-form [name="session"]'); await visible('#account-form [name="api_user"]');
+    await passwordDefault();
     assert.equal(await page.locator('#account-provider').inputValue(), 'agentrouter');
     assert.equal(await page.locator('#account-provider').isDisabled(), true);
     assert.equal(await page.locator('#account-submit').innerText(), '保存账号');
     assert.equal(await page.locator('[data-method="github"],[data-method="linuxdo"],iframe').count(), 0);
-    assert.equal(context.pages().length, pagesBeforeSiteAdd, 'site-specific account entry opens the manual form in place');
+    assert.equal(context.pages().length, pagesBeforeSiteAdd, 'site-specific account entry opens the password form in place');
     await page.locator('#modal [data-action="close"]').first().click(); await page.locator('#modal').waitFor({state: 'hidden'});
     assert.deepEqual((await fixtureState()).identity_reads, siteBeforeTargetedAdd.identity_reads);
     assert.deepEqual((await fixtureState()).login_posts, siteBeforeTargetedAdd.login_posts);
-    mark('site-specific account entry fixes the chosen site and opens manual fields without acquiring credentials');
+    mark('site-specific account entry fixes the chosen site and opens password fields without acquiring credentials');
     await page.locator('[data-action="add-site"]').first().click();
     await page.locator('#site-name').fill('兼容站点 · Node 测试');
     await page.locator('#site-domain').fill('https://compatible.example.invalid');
@@ -786,14 +849,32 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     const runs = id => state.runs.find(run => run.account_id === id);
     assert.equal(runs(any.id).status, 'success'); assert.equal(runs(any.id).reward, 1);
     assert.equal(state.accounts.find(account => account.id === any.id).balance, 51);
-    assert.equal(runs(agent.id).status, 'synced'); assert.equal(runs(agent.id).reward, null);
+    assert.equal(runs(agent.id).status, 'success'); assert.equal(runs(agent.id).reward, null);
     assert.equal(runs(sub.id).status, 'success'); assert.equal(runs(sub.id).reward, 2.5);
     assert.equal(state.accounts.find(account => account.id === sub.id).balance, 15.25);
+    const beforeCookieSave = await fixtureState();
+    const cookieId = (await api.json('/api/accounts', {method: 'POST', body: {name: 'Cookie 余额同步 · 本地测试',
+      provider: 'fixture-cookie', auth_mode: 'session', session: SECRETS.any, api_user: '7', enabled: false,
+      interval_hours: 12, proxy: {mode: 'direct'}}})).id;
+    assert.equal((await syncApi()).accounts.find(account => account.id === cookieId).balance, null);
+    assert.deepEqual(await fixtureState(), beforeCookieSave, 'custom Cookie account saves without contacting the site');
+    assert.equal((await api.json(`/api/accounts/${cookieId}/run`, {method: 'POST', body: {}})).queued, true);
+    const cookieRun = await until(async () => {
+      const current = await syncApi(), run = current.runs.find(run => run.account_id === cookieId);
+      return run && !['queued', 'running'].includes(run.status) ? run : false;
+    }, 'custom Cookie identity is checked only during an explicit balance run', 65000);
+    assert.equal(cookieRun.status, 'synced'); assert.equal(cookieRun.reward, null);
+    assert.equal((await syncApi()).accounts.find(account => account.id === cookieId).balance, 51);
+    await api.json(`/api/accounts/${cookieId}`, {method: 'DELETE', body: {}}); await page.evaluate(() => refresh(true));
     const observed = await fixtureState();
     assert.deepEqual(observed.checkin_posts, {any: 1, agent: 0, sub: 1});
-    assert.deepEqual(observed.login_posts, {any: 1, agent: 1, sub: 1});
+    assert.deepEqual(observed.login_posts, {any: 2, agent: 1, sub: 1});
+    assert.equal(observed.status_reads.any, 2, 'Any queries standard status before and after its one check-in');
+    assert.equal(observed.auth_reads.any_bearer, 5, 'both self reads, both status reads and the one check-in use the fresh Bearer and ID');
+    assert.equal(observed.auth_reads.any_cookie, 1, 'custom manual Cookie is validated by one explicit balance read');
     assert.deepEqual(observed.forbidden, []);
-    mark('real local AnyRouter/Sub2API check-in engines; AgentRouter sync creates no reward/login/check-in');
+    mark('AnyRouter modern password login uses fresh Bearer and ID for standard status and one check-in; AgentRouter retains Cookie login');
+    mark('custom manual Cookie saves locally and an explicit balance-only run verifies it without another check-in');
 
     const beforeExpiredSave = await fixtureState();
     await page.locator('[data-action="add"]').first().click(); await manualDefault();
@@ -816,9 +897,9 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
 
     await page.locator('.nav-item[data-view="logs"]').click();
     await page.evaluate(() => refresh(true));
-    await page.locator('[data-log-filter="synced"]').click();
+    await page.locator('[data-log-filter="success"]').click();
     await text('.account-table tbody', '奖励未知');
-    await page.locator('[data-action="log"]').first().click();
+    await page.locator('.account-table tbody tr').filter({hasText: 'AgentRouter'}).locator('[data-action="log"]').click();
     await text('.log-detail-grid', '奖励未知');
     await page.keyboard.press('Escape');
     await page.locator('[data-log-filter="all"]').click();
@@ -851,7 +932,7 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     }
     mark('one responsive workspace navigation supports keyboard switching across every mobile view');
     await page.setViewportSize({width: 1440, height: 1000});
-    const cancelOriginal = await addBrowser('anyrouter', '取消 · 手填表单');
+    const cancelOriginal = await addBrowser('fixture-cookie', '取消 · 手填表单');
     await page.setViewportSize({width: 390, height: 844});
     await page.locator('#credential-help summary').click(); await shot('manual-entry-mobile.png');
     assert.equal(await page.locator('#account-submit').evaluate(el => {const r=el.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight;}), true);

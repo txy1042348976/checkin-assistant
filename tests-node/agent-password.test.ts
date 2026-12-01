@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import test, { type TestContext } from 'node:test';
-import { loadConfig } from '../server/config.js';
+import { detectBrowser, loadConfig } from '../server/config.js';
 import { CheckinEngine } from '../server/engine.js';
 import { PROVIDERS } from '../server/providers.js';
 import type { AccountRow, Credentials } from '../server/types.js';
@@ -62,7 +62,7 @@ async function fixture(t: TestContext, handler: (request: IncomingMessage, respo
   assert.ok(address && typeof address !== 'string');
   provider.domain = `http://127.0.0.1:${address.port}`;
   const engine = new CheckinEngine({ providers: { agentrouter: provider },
-    config: loadConfig({}, { testMode: true, defaultProxyUrl: undefined }) });
+    config: loadConfig({}, { testMode: true, browserPath: detectBrowser(), defaultProxyUrl: undefined }) });
   t.after(async () => {
     await engine.close();
     server.closeAllConnections();

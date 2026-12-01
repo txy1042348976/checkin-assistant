@@ -17,21 +17,28 @@ const LEGACY_ENVELOPE = 'gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODymZlY8WyR2H7y33220k6cx
 const VECTOR_TIME = Date.parse('1985-10-26T01:20:00-07:00') / 1000;
 const VECTOR_IV = Buffer.from(Array.from({ length: 16 }, (_, index) => index));
 
-function temporaryDirectory(t: test.TestContext): string {
-  const directory = mkdtempSync(path.join(tmpdir(), 'checkin-node-store-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+function temporaryDirectory(t: test.TestContext, stores: Store[]): string {
+  const root = path.resolve(tmpdir());
+  const directory = mkdtempSync(path.join(root, 'checkin-node-store-'));
+  t.after(() => {
+    // Windows cannot remove SQLite files until every handle has been closed.
+    for (const store of stores) store.close();
+    assert.equal(path.dirname(path.resolve(directory)), root);
+    rmSync(directory, { recursive: true, force: true });
+  });
   return directory;
 }
 
 function fixture(t: test.TestContext, timezone = 'Asia/Shanghai') {
-  const directory = temporaryDirectory(t), providers = structuredClone(PROVIDERS);
+  const stores: Store[] = [];
+  const directory = temporaryDirectory(t, stores), providers = structuredClone(PROVIDERS);
   const store = new Store({ dataDir: directory, providers, timezone });
-  t.after(() => store.close());
+  stores.push(store);
   const add = (changes: Partial<AccountInput> = {}) => store.addAccount({
     name: 'fixture', provider: 'anyrouter', auth_mode: 'session', enabled: true,
     interval_hours: 6, session: 'fixture-private-session', api_user: '7', ...changes,
   });
-  return { directory, providers, store, add };
+  return { directory, providers, store, add, stores };
 }
 
 function makeLegacyDatabase(directory: string): void {
@@ -93,10 +100,11 @@ test('Fernet authenticates before decrypting and enforces TTL and clock-skew bou
 });
 
 test('legacy SQLite database keeps account identity, Fernet secrets and scheduling preferences on migration and restart', t => {
-  const directory = temporaryDirectory(t); makeLegacyDatabase(directory);
+  const stores: Store[] = [];
+  const directory = temporaryDirectory(t, stores); makeLegacyDatabase(directory);
   const providers = structuredClone(PROVIDERS);
   const store = new Store({ dataDir: directory, providers, timezone: 'Asia/Shanghai' });
-  t.after(() => store.close());
+  stores.push(store);
   const row = store.account(1)!;
   assert.equal(row.name, '旧版账号'); assert.equal(row.enabled, 0); assert.equal(row.interval_hours, 12);
   assert.equal(row.status, 'idle'); assert.equal(row.balance, 42); assert.equal(row.total_quota, 50);
@@ -111,7 +119,7 @@ test('legacy SQLite database keeps account identity, Fernet secrets and scheduli
   assert.equal(readFileSync(store.keyPath, 'utf8'), FERNET_KEY);
   store.close();
   const restarted = new Store({ dataDir: directory, providers, timezone: 'Asia/Shanghai' });
-  t.after(() => restarted.close());
+  stores.push(restarted);
   assert.equal(restarted.accounts().length, 1); assert.equal(restarted.credentials(restarted.account(1)!).session, 'fixture-python-session');
   assert.equal(restarted.addAccount({ name: 'new', provider: 'agentrouter', auth_mode: 'session', enabled: true, interval_hours: 6, session: 'new-private', api_user: '8' }), 2);
   assert.equal(restarted.db.prepare("SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND name IN ('runs_started_at_jd','runs_provider')").get()!.count, 2);
@@ -130,7 +138,7 @@ test('data files restrict permissions and an existing database never gets a repl
   assert.equal(existsSync(f.store.keyPath), false);
   writeFileSync(f.store.keyPath, generateFernetKey(), { mode: 0o600 });
   const wrongKeyStore = new Store({ dataDir: f.directory, providers: f.providers, timezone: 'UTC' });
-  t.after(() => wrongKeyStore.close());
+  f.stores.push(wrongKeyStore);
   assert.throws(() => wrongKeyStore.credentials(wrongKeyStore.account(1)!), error => error instanceof Error && /原 secret.key/.test(error.message) && !error.message.includes('fixture-private-session'));
   wrongKeyStore.close();
   if (process.platform !== 'win32') {

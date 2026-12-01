@@ -18,7 +18,7 @@ import { Store } from '../server/store.js';
 const SESSION = 'local-manual-waf-private-session';
 const ROTATED_SESSION = 'local-manual-waf-rotated-session';
 const ORIGINAL_SESSION = 'local-manual-waf-original-session';
-const chromePath = detectBrowser({});
+const chromePath = detectBrowser();
 const realLaunch = chromium.launch.bind(chromium);
 const payload = () => ({ session: SESSION, api_user: '7' });
 const isStatus = (status: number) => (error: unknown) => error instanceof HttpError && error.status === status;

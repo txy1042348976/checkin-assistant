@@ -30,6 +30,12 @@ function transientError(error: unknown): boolean {
     || error instanceof Error && (error.name === 'TimeoutError' || /net::ERR_(?:CONNECTION_|NETWORK_CHANGED|INTERNET_DISCONNECTED|NAME_NOT_RESOLVED|TIMED_OUT|EMPTY_RESPONSE|ABORTED|PROXY_CONNECTION_FAILED|TUNNEL_CONNECTION_FAILED)|Execution context was destroyed|Failed to fetch|Target page, context or browser has been closed/.test(error.message));
 }
 function origin(value: string): string { try { return new URL(value).origin; } catch { return ''; } }
+function passwordLoginPath(provider: Provider): string {
+  // AnyRouter's current New API login handler expects the empty Turnstile
+  // parameter even when `/api/status` reports that Turnstile is disabled.
+  return provider.name === 'anyrouter' && provider.template === 'newapi' && provider.login_api_path === '/api/user/login'
+    ? '/api/user/login?turnstile=' : provider.login_api_path;
+}
 function aborted(signal: AbortSignal): void { if (signal.aborted) throw new TransportError('aborted'); }
 async function delay(ms: number, signal: AbortSignal, testMode = false): Promise<void> {
   aborted(signal);
@@ -142,8 +148,11 @@ class HttpJobClient implements JobClient {
     const headers: Record<string, string> = { 'x-requested-with': 'XMLHttpRequest', referer: this.provider.domain + this.provider.login_path };
     const cookies = this.cookies.filter(cookie => (auth || cookie.name !== 'session') && cookieApplies(cookie, target));
     if (cookies.length) headers.cookie = cookies.map(cookie => `${cookie.name}=${cookie.value}`).join('; ');
-    if (auth && isSub2API(this.provider) && this.token) { headers.authorization = `Bearer ${this.token}`; headers['x-user-ui-request'] = '1'; }
-    else if (auth && user !== null) headers[this.provider.api_user_key] = user;
+    if (auth && this.token) {
+      headers.authorization = `Bearer ${this.token}`;
+      if (isSub2API(this.provider)) headers['x-user-ui-request'] = '1';
+    }
+    if (auth && !isSub2API(this.provider) && user !== null) headers[this.provider.api_user_key] = user;
     const reply = await httpRequest(target.href, { method, json: payload, headers, provider: this.provider, proxy: this.proxy,
       config: this.config, signal: this.signal, maxBytes: READ_BYTES });
     aborted(this.signal);
@@ -389,8 +398,11 @@ export class BrowserSession implements JobClient {
         const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
         try {
           const headers: Record<string, string> = { accept: 'application/json', 'x-requested-with': 'XMLHttpRequest', 'cache-control': 'no-cache' };
-          if (options.auth && options.bearer && options.token) { headers.authorization = 'Bearer ' + options.token; headers['x-user-ui-request'] = '1'; }
-          else if (options.auth && options.user !== null) headers[options.userHeader] = options.user;
+          if (options.auth && options.token) {
+            headers.authorization = 'Bearer ' + options.token;
+            if (options.bearer) headers['x-user-ui-request'] = '1';
+          }
+          if (options.auth && !options.bearer && options.user !== null) headers[options.userHeader] = options.user;
           if (options.payload !== undefined) headers['content-type'] = 'application/json';
           const response = await fetch(options.url, { method: options.method, headers, credentials: 'same-origin', redirect: 'error', cache: 'no-store',
             signal: controller.signal, ...(options.payload !== undefined ? { body: JSON.stringify(options.payload) } : {}) });
@@ -678,16 +690,36 @@ async function readProfile(client: JobClient, provider: Provider, id: string): P
   return snapshot ? { response, profile: data as Profile, snapshot } : { response, profile: data as Profile, kind: 'money' };
 }
 
+/** The site's calendar month, independent of the server's local timezone. */
+export function checkinMonth(timezone: string, now = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en', { timeZone: timezone, year: 'numeric', month: '2-digit' }).formatToParts(now);
+  const values = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return values.year + '-' + values.month;
+}
+
+async function readCheckinStatus(client: JobClient, provider: Provider, id: string, path: string): Promise<{ response: SiteReply; checked: boolean | undefined }> {
+  const response = await client.request(path, id);
+  const data = response.status === 200 && isJsonContentType(response.headers['content-type']) && !guardedResponse(response)
+    ? responseData(response.body, provider) : null;
+  const stats = data && isRecord(data.stats) ? data.stats : null;
+  return { response, checked: stats && typeof stats.checked_in_today === 'boolean' ? stats.checked_in_today : undefined };
+}
+
 export function classifyCheckinResponse(provider: Provider, response: SiteReply): Pick<RunResult, 'status' | 'message' | 'reward'> {
   if (guardedResponse(response)) return { status: 'manual_required', message: '站点要求人工验证，请在自己的浏览器中处理后重试。' };
-  if (response.status !== 200) return { status: [401, 403, 429].includes(response.status) ? 'manual_required' : 'failed', message: `站点返回 HTTP ${response.status}，尚未确认签到结果。` };
   const body = response.body;
+  const message = isRecord(body) ? typeof body.msg === 'string' ? body.msg : typeof body.message === 'string' ? body.message : '' : '';
+  const alreadyChecked = /已经签到|已签到|重复签到|already checked|already signed/i.test(message);
+  if (response.status === 400 && provider.template === 'newapi' && isJsonContentType(response.headers['content-type'])
+    && isRecord(body) && body.success === false && alreadyChecked) {
+    return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
+  }
+  if (response.status !== 200) return { status: [401, 403, 429].includes(response.status) ? 'manual_required' : 'failed', message: `站点返回 HTTP ${response.status}，尚未确认签到结果。` };
   if (!isRecord(body)) return { status: 'failed', message: '签到接口返回内容无效，请检查接口配置或站点防护。' };
   const reason = body.reason ?? body.code;
   if (isSub2API(provider) && reason === 'CHECK_IN_ALREADY_DONE') return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
   if (isSub2API(provider) && ['CHECK_IN_CAPTCHA_REQUIRED', 'CHECK_IN_DISABLED'].includes(String(reason))) return { status: 'manual_required', message: '站点要求人工验证或尚未开放签到，请在官网处理。' };
-  const message = typeof body.msg === 'string' ? body.msg : typeof body.message === 'string' ? body.message : '';
-  if (/已经签到|已签到|重复签到|already checked|already signed/i.test(message)) return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
+  if (alreadyChecked) return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
   const confirmed = isSub2API(provider) ? typeof body.code === 'number' && body.code === 0
     : body.success === true || provider.template === 'sign_in' && !Object.hasOwn(body, 'success') && (body.ret === 1 || body.code === 0);
   if (!confirmed) return { status: 'failed', message: '签到接口未明确确认成功，请检查签到路径、登录状态或站点兼容性。' };
@@ -786,16 +818,32 @@ export class CheckinEngine {
           catch { return { ...result, status: 'manual_required', message: '无法安全清除旧登录状态，本次未提交账号密码登录；请重新运行。' }; }
         }
         submitted = true;
-        const login = await client.request(provider.login_api_path, null, 'POST', { [isSub2API(provider) ? 'email' : 'username']: credentials.email, password: credentials.password }, false);
-        const data = login.status === 200 && !guardedResponse(login) ? responseData(login.body, provider) : null;
-        const profile = isSub2API(provider) && data && isRecord(data.user) ? data.user : data;
+        const login = await client.request(passwordLoginPath(provider), null, 'POST', { [isSub2API(provider) ? 'email' : 'username']: credentials.email, password: credentials.password }, false);
+        if (guardedResponse(login)) return { ...result, status: 'manual_required', message: '登录请求遇到站点防护、验证码或二次验证，尚未读取账号身份；请在官网完成验证后重试。' };
+        if (login.status !== 200) return { ...result, status: [401, 403, 429].includes(login.status) ? 'manual_required' : 'failed',
+          message: `登录接口返回 HTTP ${login.status}，尚未读取账号身份；请检查站点、网络或稍后重试。` };
+        const data = responseData(login.body, provider);
+        if (!data) return { ...result, status: 'manual_required', message: '站点未确认账号密码登录成功；请核对本站账号密码，并在官网处理验证码或二次验证。' };
+        const nestedUser = isRecord(data.user) ? data.user : undefined;
+        const profile = nestedUser ?? data;
         const found = profile ? profileId(profile.id) : null;
-        if (!found || id !== null && found !== id) return { ...result, status: 'manual_required', message: '账号密码登录未通过或身份不一致；请核对账号信息，遇验证码或二次验证时使用自己的浏览器登录。' };
+        if (!found) return { ...result, status: 'manual_required', message: '站点确认登录，但未返回有效用户身份；请检查站点登录接口的兼容性。' };
+        if (id !== null && found !== id || nestedUser && data.id !== undefined && profileId(data.id) !== found) return { ...result, status: 'manual_required',
+          message: '登录身份不一致（与已保存账号不符），未读取余额或提交签到；请核对是否更换了本站账号。' };
         id = found;
         if (isSub2API(provider)) {
           if (!secret(data?.access_token) || data?.refresh_token !== undefined && !secret(data.refresh_token)) return { ...result, status: 'manual_required', message: '站点尚未签发有效登录 Token，请使用自己的浏览器登录完成验证。' };
           client.token = data.access_token;
           pendingUpdate = { session: data.access_token, api_user: id, ...(typeof data.refresh_token === 'string' ? { refresh_token: data.refresh_token } : {}) };
+        } else if (nestedUser) {
+          if (!secret(data.access_token) || typeof data.token_type !== 'string' || !/^Bearer$/i.test(data.token_type)) return { ...result, status: 'manual_required',
+            message: '站点确认登录，但未签发有效 Bearer Token；请检查站点登录接口的兼容性。' };
+          // Modern New API returns a user and a short-lived access token, not a
+          // Session Cookie. Each password job logs in afresh; keep its token in
+          // memory only and clear any obsolete cached Cookie after self matches.
+          client.token = data.access_token;
+          pendingUpdate = { session: undefined, api_user: id };
+          if (typeof profile.checked_in === 'boolean') loginChecked = profile.checked_in;
         } else {
           const session = await client.session();
           if (!session || !issuedSession(login.headers['set-cookie']?.split('\n') ?? [], session)) return { ...result, status: 'manual_required', message: '登录响应未签发有效站点 Session，请使用自己的浏览器登录完成验证。' };
@@ -870,9 +918,37 @@ export class CheckinEngine {
         }
         return result;
       }
+      let statusPath: string | undefined;
+      if (provider.check_in_status === true) {
+        const target = new URL(provider.sign_in_path, provider.domain);
+        target.searchParams.set('month', checkinMonth(this.config.timezone));
+        statusPath = target.pathname + target.search;
+        const currentSnapshot = { before_balance: snapshot.balance, after_balance: snapshot.balance,
+          used_quota: snapshot.used_quota, total_quota: snapshot.total };
+        let state: Awaited<ReturnType<typeof readCheckinStatus>>;
+        try { state = await readCheckinStatus(client, provider, id, statusPath); }
+        catch (error) {
+          if (signal.aborted || browser?.signal.aborted || this.stopping) throw error;
+          return { ...result, ...currentSnapshot, message: '未能查询今日签到状态，尚未发送签到请求；请稍后重试。' };
+        }
+        if (state.checked === undefined) {
+          const manual = guardedResponse(state.response) || [401, 403, 429].includes(state.response.status);
+          return { ...result, ...currentSnapshot, status: manual ? 'manual_required' : 'failed',
+            message: manual ? '签到状态查询要求重新登录或人工验证，尚未发送签到请求。'
+              : '签到状态未能明确确认，尚未发送签到请求；请检查站点接口后重试。' };
+        }
+        if (state.checked) return { ...result, ...currentSnapshot, status: 'already_checked', reward: 0,
+          message: '站点确认今日已签到，已跳过重复提交并同步余额。' };
+      }
       submitted = true;
       const checkin = await client.request(provider.sign_in_path, id, 'POST', {});
       Object.assign(result, classifyCheckinResponse(provider, checkin), { before_balance: snapshot.balance });
+      if (statusPath && ['success', 'already_checked'].includes(result.status)) {
+        try {
+          const state = await readCheckinStatus(client, provider, id, statusPath);
+          if (state.checked !== true) result.message += ' 签到状态暂未同步，保留接口已确认的结果。';
+        } catch { result.message += ' 签到状态暂未读取，保留接口已确认的结果。'; }
+      }
       try {
         const after = await readProfile(client, provider, id);
         if (after.kind || !after.snapshot) { result.message += ' 签到后余额未能读取，金额暂未确认；保留上次余额。'; return result; }

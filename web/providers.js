@@ -9,7 +9,7 @@ function sitesView(){
   const builtin=providers().filter(p=>!p.custom),custom=providers().filter(p=>p.custom);
   const card=p=>{
     const loginUrl=userSiteUrl(p.id),token=p.template?.startsWith('sub2api')?'登录 Token':'Session';
-    const methods=[p.login_methods?.includes('session')?token:null,p.login_methods?.includes('password')?'账号密码':null].filter(Boolean);
+    const methods=builtinPasswordOnly(p)?['本站账号密码']:[p.login_methods?.includes('session')?token:null,p.login_methods?.includes('password')?'账号密码':null].filter(Boolean);
     const capability=p.custom?siteTemplates[visibleSiteMode(p.template)]||'兼容站点':p.id==='agentrouter'?'登录奖励与余额同步':'每日接口签到';
     const count=Math.max(0,Number(p.account_count)||0);
     return `<article class="site-card" data-site-id="${esc(p.id)}">

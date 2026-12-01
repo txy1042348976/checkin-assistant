@@ -4,10 +4,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { loadConfig } from '../server/config.js';
-import { PROVIDERS } from '../server/providers.js';
+import { PROVIDERS, providerFromConfig } from '../server/providers.js';
 import { Scheduler } from '../server/scheduler.js';
 import { Store } from '../server/store.js';
-import type { RunResult } from '../server/types.js';
+import type { AccountRow, Credentials, RunResult } from '../server/types.js';
 
 async function until(condition: () => boolean): Promise<void> {
   const deadline = Date.now() + 2000;
@@ -17,10 +17,37 @@ async function until(condition: () => boolean): Promise<void> {
 function fixture(t: test.TestContext) {
   const directory = mkdtempSync(path.join(tmpdir(), 'checkin-node-schedule-'));
   const providers = structuredClone(PROVIDERS), config = loadConfig({}, { dataDir: directory, schedulerTickMs: 100000 });
+  providers.subfixture = providerFromConfig('subfixture', { name: 'Scheduler Sub2API Fixture', domain: 'https://sub.example.test', template: 'sub2api' });
   const store = new Store({ dataDir: directory, providers, timezone: config.timezone });
   t.after(() => { store.close(); rmSync(directory, { recursive: true, force: true }); });
   const add = (name: string) => store.addAccount({ name, provider: 'anyrouter', auth_mode: 'session', enabled: true, interval_hours: 6, session: name + '-private', api_user: '7' });
-  return { store, config, add };
+  return { store, config, add, providers, directory };
+}
+
+async function runCredentialUpdate(t: test.TestContext, f: ReturnType<typeof fixture>, id: number,
+  update: Partial<Credentials>): Promise<{ startedWith: Credentials; scheduler: Scheduler }> {
+  let startedWith: Credentials | undefined;
+  const engine = {
+    async run(_row: AccountRow, credentials: Credentials): Promise<RunResult> {
+      startedWith = credentials;
+      return { status: 'success', message: 'Synthetic verified account update', reward: 0,
+        _session_update: structuredClone(update) };
+    },
+    async close() {},
+  };
+  const scheduler = new Scheduler(f.store, engine, f.config);
+  t.after(() => scheduler.close());
+  scheduler.start();
+  assert.equal(scheduler.enqueue(id), true);
+  await until(() => f.store.account(id)?.status === 'success' && !scheduler.active.size);
+  assert.ok(startedWith, 'Scheduler passed the encrypted account credentials to its engine');
+  return { startedWith, scheduler };
+}
+
+function assertPublicStateHides(f: ReturnType<typeof fixture>, id: number, values: string[]): void {
+  const row = f.store.account(id)!;
+  const publicState = JSON.stringify({ account: f.store.publicAccount(row), dashboard: f.store.dashboard(), runs: f.store.runs() });
+  for (const value of values) assert.equal(publicState.includes(value), false, `public state must not expose ${value}`);
 }
 
 test('scheduler prevents duplicate starts, caps concurrency and saves real result without exposing credentials', async t => {
@@ -73,4 +100,57 @@ test('task failure preserves last balance instead of inventing a successful rewa
   await until(() => f.store.runs()[0]?.status === 'failed');
   assert.equal(f.store.account(id)!.balance, 42); assert.equal(f.store.runs()[0].reward, null);
   assert.equal(JSON.stringify(f.store.dashboard()).includes('fixture-sensitive-secret'), false);
+});
+
+test('scheduler clears a stale Cookie after a verified modern New API password login without persisting its Bearer', async t => {
+  const f = fixture(t), staleSession = 'fixture-stale-newapi-session', bearer = 'fixture-newapi-access-token';
+  const password = 'fixture-modern-newapi-password', email = 'fixture-modern-newapi@example.test';
+  const id = f.store.addAccount({ name: 'modern New API password', provider: 'anyrouter', auth_mode: 'password', enabled: true,
+    interval_hours: 6, email, password, session: staleSession, api_user: '7' });
+  assert.equal(f.store.credentials(f.store.account(id)!).session, staleSession, 'fixture starts with the obsolete encrypted Cookie');
+
+  const { startedWith } = await runCredentialUpdate(t, f, id, { session: undefined, api_user: '7' });
+  assert.equal(startedWith!.email, email); assert.equal(startedWith!.password, password);
+  assert.equal(startedWith!.session, staleSession);
+
+  const row = f.store.account(id)!;
+  const persisted = f.store.credentials(row);
+  assert.equal(row.encrypted === '', false, 'credentials remain encrypted in the account row');
+  assert.equal(persisted.email, email, 'site username remains encrypted and available');
+  assert.equal(persisted.password, password, 'site password remains encrypted and available');
+  assert.equal(persisted.api_user, '7', 'verified New API user ID is saved');
+  assert.equal(Object.hasOwn(persisted, 'session'), false, 'obsolete Cookie session is removed from encrypted storage');
+  assert.equal(Object.hasOwn(persisted, 'access_token'), false);
+  assert.equal(JSON.stringify(persisted).includes(bearer), false, 'short-lived Bearer remains in the engine only');
+  assert.equal(row.encrypted.includes(bearer), false, 'raw encrypted record does not contain the Bearer in plaintext');
+  assertPublicStateHides(f, id, [email, password, staleSession, bearer]);
+});
+
+test('scheduler still encrypts rotated legacy Cookie credentials and user ID', async t => {
+  const f = fixture(t), oldSession = 'fixture-old-cookie-session', newSession = 'fixture-new-cookie-session';
+  const id = f.store.addAccount({ name: 'legacy Cookie account', provider: 'anyrouter', auth_mode: 'session', enabled: true,
+    interval_hours: 6, session: oldSession, api_user: '6' });
+  const { startedWith } = await runCredentialUpdate(t, f, id, { session: newSession, api_user: '7' });
+  assert.equal(startedWith!.session, oldSession);
+
+  const persisted = f.store.credentials(f.store.account(id)!);
+  assert.equal(persisted.session, newSession);
+  assert.equal(persisted.api_user, '7');
+  assertPublicStateHides(f, id, [oldSession, newSession]);
+});
+
+test('scheduler still encrypts rotated Sub2API access and refresh tokens', async t => {
+  const f = fixture(t), oldAccess = 'fixture-old-sub2api-access-token', newAccess = 'fixture-new-sub2api-access-token';
+  const newRefresh = 'fixture-new-sub2api-refresh-token';
+  const id = f.store.addAccount({ name: 'Sub2API account', provider: 'subfixture', auth_mode: 'session', enabled: true,
+    interval_hours: 6, session: oldAccess, refresh_token: 'fixture-old-sub2api-refresh-token', api_user: '27' });
+  const { startedWith } = await runCredentialUpdate(t, f, id, { session: newAccess, refresh_token: newRefresh, api_user: '27' });
+  assert.equal(startedWith!.session, oldAccess);
+  assert.equal(startedWith!.refresh_token, 'fixture-old-sub2api-refresh-token');
+
+  const persisted = f.store.credentials(f.store.account(id)!);
+  assert.equal(persisted.session, newAccess);
+  assert.equal(persisted.refresh_token, newRefresh);
+  assert.equal(persisted.api_user, '27');
+  assertPublicStateHides(f, id, [oldAccess, newAccess, newRefresh, 'fixture-old-sub2api-refresh-token']);
 });

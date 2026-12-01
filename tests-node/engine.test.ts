@@ -12,6 +12,7 @@ import type { AccountRow, CookieData, Credentials, Provider, RunResult, Template
 
 const SESSION = 'fixture-site-session';
 const NEW_SESSION = 'fixture-new-session';
+const NEW_BEARER = 'fixture-new-any-bearer-token';
 const UPSTREAM = 'fixture-upstream-cache';
 const chromePath = detectBrowser();
 const realLaunch = chromium.launch.bind(chromium);
@@ -149,26 +150,38 @@ interface BrowserFixtureOptions {
   lowMemory?: boolean;
   rawWaf?: boolean;
   rawFailure?: 'unauthorized' | 'identity' | 'money';
+  passwordLogin?: boolean;
+  modernPassword?: boolean;
 }
 async function browserFixture(t: test.TestContext, options: BrowserFixtureOptions = {}) {
   const provider = structuredClone(PROVIDERS[options.provider ?? 'agentrouter']);
   const method = options.method ?? 'linuxdo';
-  const paths: { origin: string; path: string; method: string; cookie: string }[] = [], added: CookieData[][] = [], contexts: BrowserContext[] = [];
+  const paths: { origin: string; path: string; method: string; cookie: string; bearer?: string; user?: string; body?: unknown }[] = [], added: CookieData[][] = [], contexts: BrowserContext[] = [];
   const failures: { phase: string; name: string; launch: number; navigation: boolean; context_destroyed: boolean;
     page_closed: boolean; timeout: boolean }[] = [];
   let launches = 0, fresh = false;
-  const server = createServer((req, res) => {
+  const server = createServer(async (req, res) => {
     const target = provider.domain, url = new URL(req.url!, target);
-    paths.push({ origin: target, path: url.pathname, method: req.method!, cookie: req.headers.cookie ?? '' });
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    paths.push({ origin: target, path: url.pathname, method: req.method!, cookie: req.headers.cookie ?? '',
+      bearer: req.headers.authorization ?? '', user: String(req.headers[provider.api_user_key] ?? ''), body: raw ? JSON.parse(raw) as unknown : undefined });
     const html = (body: string, cookies?: string[]) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ...(cookies?.length ? { 'Set-Cookie': cookies } : {}) }); res.end(body);
     };
     if (['/', '/login'].includes(url.pathname)) {
       const waf = (options.missingWaf ? [] : provider.waf_cookie_names).map(name => `${name}=fixture-waf; Path=/; SameSite=Lax`);
-      const extras = `<script>fetch('/api/user/self').catch(()=>{});fetch('/api/user/sign_in',{method:'POST'}).catch(()=>{});fetch('/api/user/logout').catch(()=>{});fetch('/api/user/login',{method:'POST',body:'{}'}).catch(()=>{});fetch('/api/user/register',{method:'POST',body:'{}'}).catch(()=>{})</script>`;
+      const extras = `<script>fetch('/api/user/self').catch(()=>{});fetch('/api/user/sign_in',{method:'POST'}).catch(()=>{});fetch('/api/user/checkin?month=2026-01').catch(()=>{});fetch('/api/user/checkin',{method:'POST'}).catch(()=>{});fetch('/api/user/logout').catch(()=>{});fetch('/api/user/login',{method:'POST',body:'{}'}).catch(()=>{});fetch('/api/user/register',{method:'POST',body:'{}'}).catch(()=>{})</script>`;
       const authorize = method === 'github' ? 'https://github.com/login/oauth/authorize' : 'https://connect.linux.do/oauth2/authorize';
       const link = authorize + '?client_id=fixture-client&state=fixture-state' + (options.omitRedirect ? '' : '&redirect_uri=' + encodeURIComponent(target + '/oauth/' + method));
       return html(`<meta charset='utf-8'>${extras}<button type='button' onclick="fetch('/api/oauth/state').then(response=>response.json()).then(()=>{location.href='${link}'})">使用 ${method === 'github' ? 'GitHub' : 'LinuxDO'} 登录</button>`, waf);
+    }
+    if (url.pathname === provider.login_api_path && req.method === 'POST' && options.passwordLogin) {
+      if (options.modernPassword) return json(res, 200, { success: true, data: {
+        access_token: NEW_BEARER, token_type: 'Bearer', access_expires_at: 1_900_000_000,
+        session: { sid: 'fixture-session-metadata', current: true }, user: { id: 7 },
+      } });
+      return json(res, 200, { success: true, data: { id: 7 } },
+        { 'Set-Cookie': `session=${NEW_SESSION}; Path=/; HttpOnly; SameSite=Lax` });
     }
     if (url.pathname === '/api/status') return json(res, 200, { success: true, data: { system_name: 'Fixture', linuxdo_client_id: 'fixture-client', github_client_id: 'fixture-client' } });
     if (url.pathname === '/api/oauth/state') return json(res, 200, { success: true, data: 'fixture-state' });
@@ -180,6 +193,10 @@ async function browserFixture(t: test.TestContext, options: BrowserFixtureOption
       return json(res, 200, { success: true, data: { id: options.loginId ?? 7, ...(options.checked === undefined ? {} : { checked_in: options.checked }), quota: 0, used_quota: 0 } },
         options.issueSession === false ? {} : { 'Set-Cookie': `session=${NEW_SESSION}; Path=/; HttpOnly; SameSite=Lax` });
     }
+    if (options.modernPassword && [provider.user_info_path, provider.sign_in_path].includes(url.pathname)
+      && (req.headers.authorization !== 'Bearer ' + NEW_BEARER || req.headers[provider.api_user_key] !== '7')) {
+      return json(res, 401, { success: false, message: 'Fixture requires its newly issued Bearer and matching ID' });
+    }
     if (url.pathname === provider.user_info_path) {
       if (options.rawWaf && !String(req.headers.cookie).includes('acw_tc=fixture-waf')) return html('aliyun_waf: local verification required');
       if (options.rawFailure === 'unauthorized') return json(res, 401, { success: false });
@@ -188,7 +205,10 @@ async function browserFixture(t: test.TestContext, options: BrowserFixtureOption
       if (fresh && options.missingMoney) return json(res, 200, { success: true, data: { id: options.afterId ?? 7 } });
       return json(res, 200, { success: true, data: { id: fresh ? options.afterId ?? 7 : 7, quota: fresh ? 26_000_000 : 25_000_000, used_quota: 5_000_000, checked_in: true } });
     }
-    if (url.pathname === provider.sign_in_path) { fresh = true; return json(res, 200, { success: true }); }
+    if (url.pathname === provider.sign_in_path) {
+      if (req.method === 'GET') return json(res, 200, { success: true, data: { stats: { checked_in_today: fresh } } });
+      fresh = true; return json(res, 200, { success: true });
+    }
     if (url.pathname === '/console') return html('<h1>Fixture dashboard</h1>');
     res.writeHead(404); res.end('Local fixture only');
   });
@@ -267,15 +287,78 @@ test('Agent Session-only self response with checked_in=true remains a sync with 
   assert.equal(f.added.filter(batch => batch.some(cookie => cookie.name === 'session')).length, 1);
 });
 
-test('Any WAF bootstrap precedes Session installation, then identity/check-in/fresh balance are explicit', { skip: !chromePath }, async t => {
+test('Any WAF bootstrap precedes Session installation, then identity/status/check-in/fresh balance are explicit', { skip: !chromePath }, async t => {
   const f = await browserFixture(t, { provider: 'anyrouter' });
   const result = await f.engine.run(row('anyrouter'), credentials());
   assert.equal(result.status, 'success'); assert.equal(result.after_balance, 52); assert.equal(result.reward, 2);
   assert.deepEqual(f.paths.filter(call => call.path.startsWith('/api/user')).map(call => [call.path, call.method]),
-    [['/api/user/self', 'GET'], ['/api/user/sign_in', 'POST'], ['/api/user/self', 'GET']]);
+    [['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'], ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET']]);
   assert.equal(f.paths[0].cookie.includes(SESSION), false);
   for (const call of f.paths.filter(call => call.path.startsWith('/api/user'))) {
     assert.match(call.cookie, /acw_tc=fixture-waf/); assert.match(call.cookie, /cdn_sec_tc=fixture-waf/); assert.match(call.cookie, /acw_sc__v2=fixture-waf/);
+  }
+});
+
+for (const cached of [false, true]) test(`Any password WAF flow obtains a fresh Session and ID without manual credentials (${cached ? 'old internal cache' : 'no cache'})`, { skip: !chromePath }, async t => {
+  const f = await browserFixture(t, { provider: 'anyrouter', passwordLogin: true });
+  const result = await f.engine.run(row('anyrouter', { auth_mode: 'password', login_via: null, has_snapshot: 0 }), {
+    email: 'fixture-any-user', password: 'fixture-any-password', proxy: { mode: 'direct' },
+    ...(cached ? { session: SESSION } : {}),
+  });
+  assert.equal(result.status, 'success'); assert.equal(result.reward, 2); assert.equal(result.after_balance, 52);
+  assert.equal(result._session_update?.session, NEW_SESSION); assert.equal(result._session_update?.api_user, '7');
+  const business = f.paths.filter(call => call.path.startsWith('/api/user'));
+  assert.deepEqual(business.map(call => [call.path, call.method]), [
+    ['/api/user/login', 'POST'], ['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'],
+    ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET'],
+  ]);
+  assert.deepEqual(business[0].body, { username: 'fixture-any-user', password: 'fixture-any-password' });
+  assert.equal(business[0].cookie.includes('session='), false);
+  assert.equal(business[0].user, '');
+  for (const call of business.slice(1)) { assert.match(call.cookie, new RegExp('session=' + NEW_SESSION)); assert.equal(call.user, '7'); }
+  for (const call of business) {
+    assert.match(call.cookie, /acw_tc=fixture-waf/); assert.match(call.cookie, /cdn_sec_tc=fixture-waf/); assert.match(call.cookie, /acw_sc__v2=fixture-waf/);
+  }
+  assert.equal(f.added.some(batch => batch.some(cookie => cookie.name === 'session')), false, 'password runs never install an old Session');
+  assert.equal(f.paths.some(call => call.path === '/api/user/sign_in'), false, 'page-authored old and new business requests stay blocked');
+});
+
+for (const lowMemory of [false, true]) for (const cached of [false, true]) test(`Any modern password WAF flow uses only a fresh in-memory Bearer and matching ID (${lowMemory ? 'low-memory, ' : ''}${cached ? 'old internal Session' : 'no cache'})`, { skip: !chromePath }, async t => {
+  const f = await browserFixture(t, { provider: 'anyrouter', passwordLogin: true, modernPassword: true, lowMemory });
+  const release = lowMemory ? await f.resources.acquire(new AbortController().signal) : undefined;
+  if (release) t.after(release);
+  const running = f.engine.run(row('anyrouter', { auth_mode: 'password', login_via: null, has_snapshot: 0 }), {
+    email: 'fixture-any-user', password: 'fixture-any-password', proxy: { mode: 'direct' },
+    ...(cached ? { session: SESSION } : {}),
+  });
+  if (release) {
+    const deadline = Date.now() + 2000;
+    while (!f.resources.queuedCount && Date.now() < deadline) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.resources.queuedCount, 1, 'modern Any waits for the shared small-memory browser budget');
+    assert.equal(f.launches, 0, 'a queued Any task cannot launch a second Chromium');
+    release();
+  }
+  const result = await running;
+  assert.equal(result.status, 'success'); assert.equal(result.reward, 2); assert.equal(result.after_balance, 52);
+  assert.equal(result._session_update?.api_user, '7'); assert.equal(result._session_update?.session, undefined);
+  assert.equal(JSON.stringify(result).includes(NEW_BEARER), false, 'Bearer never enters persisted credentials or messages');
+  assert.equal(JSON.stringify(result).includes('fixture-session-metadata'), false, 'session metadata is not a Cookie');
+  const business = f.paths.filter(call => call.path.startsWith('/api/user'));
+  assert.deepEqual(business.map(call => [call.path, call.method]), [
+    ['/api/user/login', 'POST'], ['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'],
+    ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET'],
+  ], 'spontaneous SPA login, self, legacy and current check-in requests remain blocked');
+  assert.deepEqual(business[0].body, { username: 'fixture-any-user', password: 'fixture-any-password' });
+  assert.equal(business[0].bearer, ''); assert.equal(business[0].user, '');
+  for (const call of business) {
+    assert.equal(call.cookie.includes('session='), false);
+    assert.match(call.cookie, /acw_tc=fixture-waf/); assert.match(call.cookie, /cdn_sec_tc=fixture-waf/); assert.match(call.cookie, /acw_sc__v2=fixture-waf/);
+  }
+  for (const call of business.slice(1)) { assert.equal(call.bearer, 'Bearer ' + NEW_BEARER); assert.equal(call.user, '7'); }
+  assert.equal(f.added.some(batch => batch.some(cookie => cookie.name === 'session')), false);
+  if (lowMemory) {
+    assert.equal(f.resources.activeCount, 0); assert.equal(f.resources.queuedCount, 0);
+    assert.equal(f.launches, 1); assert.equal(f.contexts[0].pages().length, 0, 'task completion closes its temporary browser');
   }
 });
 
@@ -385,7 +468,7 @@ test('low-memory Any retains WAF browser preparation and makes one check-in subm
   assert.equal(f.launches, 1); assert.equal(f.resources.activeCount, 0); assert.equal(f.contexts[0].pages().length, 0);
   assert.equal(f.paths[0].path, '/'); assert.equal(f.paths[0].cookie.includes(SESSION), false);
   assert.deepEqual(f.paths.filter(call => call.path.startsWith('/api/user')).map(call => [call.path, call.method]),
-    [['/api/user/self', 'GET'], ['/api/user/sign_in', 'POST'], ['/api/user/self', 'GET']]);
+    [['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'], ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET']]);
 });
 
 test('Agent Axios-style XHR callback retains original response evidence before immediate SPA navigation', { skip: !chromePath }, async t => {

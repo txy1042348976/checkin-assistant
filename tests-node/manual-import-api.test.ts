@@ -20,12 +20,14 @@ async function fixture(t: test.TestContext) {
     const endpoint = new URL(request.url!, 'http://127.0.0.1').pathname;
     observed.push({ method: request.method!, path: endpoint, cookie: request.headers.cookie || '', user: String(request.headers['new-api-user'] || '') });
     const expired = request.headers.cookie?.includes('invalid-fixture-session');
-    const checking = request.method === 'POST' && endpoint === '/api/user/sign_in';
-    const status = expired ? 401 : checking || request.method === 'GET' && endpoint === '/api/user/self' ? 200 : 404;
+    const checking = request.method === 'POST' && endpoint === '/api/user/checkin';
+    const readingStatus = request.method === 'GET' && endpoint === '/api/user/checkin';
+    const status = expired ? 401 : checking || readingStatus || request.method === 'GET' && endpoint === '/api/user/self' ? 200 : 404;
     if (checking && status === 200) state.checked = true;
     setTimeout(() => {
       response.writeHead(status, { 'content-type': 'application/json' });
-      response.end(JSON.stringify(status === 200 ? { success: true, data: { id: 7, username: 'fixture', quota: state.checked ? 26_000_000 : 25_000_000, used_quota: 0 } }
+      response.end(JSON.stringify(status === 200 ? readingStatus ? { success: true, data: { stats: { checked_in_today: state.checked } } }
+        : { success: true, data: { id: 7, username: 'fixture', quota: state.checked ? 26_000_000 : 25_000_000, used_quota: 0 } }
         : { success: false, message: 'fixture-rejected' }));
     }, state.delay);
   });
@@ -142,7 +144,7 @@ test('the first explicit run verifies saved credentials before one check-in and 
   const started = await f.post({}, {}, `/api/accounts/${id}/run`);
   assert.equal(started.status, 202); assert.equal(started.data.queued, true); await waitForRun(f, id);
   assert.deepEqual(f.observed.map(request => [request.path, request.method]),
-    [['/api/user/self', 'GET'], ['/api/user/sign_in', 'POST'], ['/api/user/self', 'GET']]);
+    [['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'], ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET']]);
   for (const request of f.observed) { assert.equal(request.cookie, 'session=' + SESSION); assert.equal(request.user, '7'); }
   const row = f.runtime.store.account(id)!; assert.equal(row.status, 'success'); assert.equal(row.balance, 52); assert.equal(row.has_snapshot, 1);
   const run = f.runtime.store.runs()[0]; assert.equal(run.status, 'success'); assert.equal(run.reward, 2);
@@ -162,13 +164,36 @@ test('an expired Session is rejected on the first run without check-in or fabric
   assert.equal(f.state.browserLaunches, 0);
 });
 
-test('password account save accepts the site username or email without Session/ID and performs no immediate login or check-in', async t => {
-  const f = await fixture(t);
-  const result = await f.post({ name: 'Agent 密码账号', provider: 'agentrouter', auth_mode: 'password', email: 'fixture-user@example.com',
-    password: 'Fixture-Site-Password!', interval_hours: 6 }, {}, '/api/accounts');
-  assert.equal(result.status, 201); assert.equal(f.runtime.store.accounts().length, 1);
-  assert.deepEqual(f.observed, []); assert.equal(f.runtime.store.runs().length, 0);
-  const credentials = f.runtime.store.credentials(f.runtime.store.account(result.data.id)!);
-  assert.equal(credentials.email, 'fixture-user@example.com'); assert.equal(credentials.session, undefined); assert.equal(credentials.api_user, undefined);
-  assert.equal(f.state.browserLaunches, 0);
-});
+for (const provider of ['anyrouter', 'agentrouter']) {
+  for (const identity of ['fixture-site-user', 'fixture-user@example.com']) {
+    test(`${provider} password save accepts ${identity.includes('@') ? 'email' : 'username'} without Session/ID or immediate site requests`, async t => {
+      const f = await fixture(t);
+      const result = await f.post({ name: '本站密码账号', provider, email: identity,
+        password: 'Fixture-Site-Password!', interval_hours: 6 }, {}, '/api/accounts');
+      assert.equal(result.status, 201); assert.equal(f.runtime.store.accounts().length, 1);
+      assert.deepEqual(f.observed, []); assert.equal(f.runtime.store.runs().length, 0);
+      const row = f.runtime.store.account(result.data.id)!;
+      assert.equal(row.auth_mode, 'password');
+      const credentials = f.runtime.store.credentials(row);
+      assert.equal(credentials.email, identity); assert.equal(credentials.password, 'Fixture-Site-Password!');
+      assert.equal(credentials.session, undefined); assert.equal(credentials.api_user, undefined);
+      assert.equal(row.encrypted.includes('Fixture-Site-Password!'), false);
+      const catalog = await fetch(f.origin + '/api/bootstrap', { headers: { cookie: f.cookie } }).then(response => response.json());
+      assert.equal(catalog.providers.find((site: { id: string }) => site.id === provider).preferred_auth_mode, 'password');
+      assert.equal(JSON.stringify(catalog).includes('Fixture-Site-Password!'), false);
+    });
+  }
+  test(`${provider} stored Session account can switch to site password without resubmitting Cookie or ID`, async t => {
+    const f = await fixture(t);
+    const id = f.runtime.store.addAccount({ name: '旧登录账号', provider, auth_mode: 'session', enabled: false,
+      session: SESSION, api_user: '7', interval_hours: 12, proxy: { mode: 'direct' } });
+    const response = await fetch(f.origin + '/api/accounts/' + id, { method: 'PUT',
+      headers: { cookie: f.cookie, origin: f.origin, 'x-csrf-token': f.csrf, 'content-type': 'application/json' },
+      body: JSON.stringify({ auth_mode: 'password', email: 'fixture-site-user', password: 'Fixture-Site-Password!' }) });
+    assert.equal(response.status, 200); assert.deepEqual(f.observed, []);
+    const row = f.runtime.store.account(id)!;
+    assert.equal(row.auth_mode, 'password'); assert.equal(row.enabled, 0); assert.equal(row.interval_hours, 12);
+    assert.deepEqual(f.runtime.store.credentials(row), { email: 'fixture-site-user', password: 'Fixture-Site-Password!', proxy: { mode: 'direct' } });
+    assert.equal(f.runtime.store.accounts().length, 1); assert.equal(f.runtime.store.runs().length, 0);
+  });
+}
