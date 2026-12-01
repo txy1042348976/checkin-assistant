@@ -11,11 +11,18 @@ const input = (overrides = {}) => ({ name: '合成站点', domain: 'https://fixt
 const invalid = (error: unknown) => error instanceof HttpError && error.status === 422;
 
 test('built-in catalog preserves Any explicit check-in, Agent login reward and WAF/proxy behavior', () => {
-  assert.equal(PROVIDERS.anyrouter.sign_in_path, '/api/user/sign_in');
+  assert.equal(PROVIDERS.anyrouter.template, 'newapi');
+  assert.equal(PROVIDERS.anyrouter.sign_in_path, '/api/user/checkin');
+  assert.equal(PROVIDERS.anyrouter.check_in_status, true);
   assert.deepEqual(PROVIDERS.anyrouter.waf_cookie_names, ['acw_tc', 'cdn_sec_tc', 'acw_sc__v2']);
   assert.equal(PROVIDERS.agentrouter.sign_in_path, null); assert.equal(PROVIDERS.agentrouter.use_proxy, true);
   const catalog = providerCatalog();
   assert.deepEqual(catalog.map(site => site.id), ['anyrouter', 'agentrouter']);
+  assert.deepEqual(catalog.map(site => site.preferred_auth_mode), ['password', 'password']);
+  for (const id of ['anyrouter', 'agentrouter']) {
+    assert.equal(supports(PROVIDERS, id, 'password'), true);
+    assert.equal(supports(PROVIDERS, id, 'session'), true, 'stored Session accounts remain compatible');
+  }
   assert.equal(supports(PROVIDERS, 'anyrouter', 'github'), true);
   assert.equal(supports(PROVIDERS, '__proto__', 'session'), false);
 });

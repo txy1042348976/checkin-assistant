@@ -54,6 +54,8 @@ export interface Provider extends Omit<ProviderInput, 'name'> {
   custom: boolean;
   active: boolean;
   login_methods: string[];
+  preferred_auth_mode?: AuthMode;
+  check_in_status?: boolean;
   oauth_availability: string;
   oauth_navigation_paths: string[];
   waf_cookie_names: string[];

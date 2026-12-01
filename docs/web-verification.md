@@ -1,8 +1,8 @@
 # 签到助手验证说明
 
-本文件记录 **v1.0.8** 的本地与 GitHub CI 验证结果、可复现流程与覆盖范围。测试使用临时安装、独立浏览器上下文和本地模拟站点，不读取日常浏览器凭据，也不对真实站点执行签到。
+本文件保留 **v1.0.8** 的历史本地与 GitHub CI 验证结果，并说明当前代码的可复现流程与覆盖范围。自动回归使用临时安装、独立浏览器上下文和本地模拟站点，不读取日常浏览器凭据，也不对真实站点执行签到。经用户授权的真实账号验证单独记录，不属于自动回归。
 
-## 本次验证记录
+## 2026-11-11 历史验证记录
 
 验证日期为 **2026-11-11**，本地环境为 **macOS arm64、Node.js v24.13.1**。
 
@@ -22,13 +22,82 @@
 
 Docker 最终源码镜像与 Linux x64 GitHub CI 的验收结果见下文。
 
+## AnyRouter 标准签到与内置站点密码流程
+
+当前代码的新增检查范围包括：
+
+- AnyRouter 与 AgentRouter 新建表单使用本站用户名或邮箱和密码，用户无需提供 Session Cookie 或站内用户 ID；自定义站点与 Sub2API 保留 Session / Token 表单。
+- 后台密码登录兼容站点 Session Cookie 和新版 New API 的 `data.user` / Bearer Token，先核对登录与 self 身份；新版 Bearer Token 仅留在任务内存中，旧 Session 账号和文件备份继续兼容。
+- AnyRouter 使用标准 `/api/user/checkin`，按配置时区查询当前月份，严格读取 `data.stats.checked_in_today`；今日已签时不提交，未签时只提交一次。
+- 状态查询失败或字段异常不能误记为今日未签；提交后的未知结果不自动重放请求。
+- 覆盖明确的重复签到响应、身份不一致、签到后状态或余额读取失败，以及月份时区边界。
+
+上文和下文标明 2026-11-11 的通过数量、截图、镜像及 CI 记录均为历史验收，不能代表这次逻辑改动已通过；本次结果以对应测试运行输出和新生成报告为准。
+
+## 2026-12-01 本轮本地验证
+
+本轮在 Windows x64、Node.js v24.22.2、系统 Chrome 下执行，基于主线加入 AnyRouter 标准接口和内置站点密码录入的改动，结果为：
+
+| 检查 | 结果 |
+|---|---|
+| 后端构建 | 通过 |
+| 源码与测试严格 TypeScript 检查、前端与 smoke JavaScript 语法 | 通过 |
+| 后端回归 | 213 / 213 通过，0 失败、0 跳过 |
+| 历史兼容扩展回归 | 20 / 20 通过 |
+| 基础网页 UI / API | 23 项通过，23 张截图 |
+| 账号迁移网页专项 | 11 项通过，9 张截图 |
+| 两套网页的 JavaScript 错误与禁止请求 | 均为 0 |
+| Docker 镜像回归 | 12 项容器检查、23 项基础网页、11 项账号专项全部通过 |
+
+网页报告位于 `build/any-password-ui/report.json` 与 `build/any-password-transfer-ui/report.json`。浏览器引擎回归包含真实 Chrome 访问本地 WAF 模拟页的密码登录链路，验证无手填 Session / 用户 ID、旧内部 Session 不随登录 POST 发送、后续只使用新签发凭据；测试没有访问真实 AnyRouter 或 AgentRouter 账号。
+
+本机 Docker Desktop Linux 引擎已启动，并从当前工作区构建 `checkin-assistant:any-password`。容器环境为 **Linux amd64、Node.js v24.23.0、Chromium 156.0.8078.114**。镜像 ID 为：
+
+```text
+sha256:e503d75d7c4b9e6009f6566f0bd635c087cd9f77ffa00f7128e5bfde1ccfd74c
+```
+
+容器验证报告位于 `build/any-password-docker/report.json`，两套网页报告位于同目录的 `ui/` 和 `account-transfer-ui/`，共生成 32 张截图。JavaScript 错误、禁止请求和临时容器清理错误均为 0。确认应用与 Chromium 使用 UID 1000、密钥和数据库权限为 0600，容器资源与本地构建字节一致。
+
+重启后管理员登录、账号、密钥、日志和待导入状态全部保留。AnyRouter 模拟站点在完整容器流程中只收到 1 次签到 POST；重启后运行旧 Session 账号时，状态查询确认已签并跳过再次提交。Windows 工作区的 Shell 入口已规范为 LF，并由 `.gitattributes` 固定，避免 Linux 启动时受 CRLF 影响。
+
+本地预览实例使用独立 Docker 数据卷 `checkin-assistant-any-preview-data`，仅监听 `http://127.0.0.1:8767`，首次使用在网页设置管理员账号。预览实例不写入项目的 `./data`，测试凭据与模拟账号只存在于已清理的隔离测试实例中。
+
+## 2026-12-01 新版 Any 密码登录修复验收
+
+本次继续处理正确账号密码被误报为登录失败或身份不一致的问题。新版登录成功响应把身份放在 `data.user`，并签发 `data.access_token` 与 Bearer 类型；旧实现只读取顶层 `data.id` 并要求 Session Cookie，因而不能完成后续身份校验。
+
+修复后，Any 密码登录使用 `/api/user/login?turnstile=`，兼容嵌套身份与新版 Bearer，并先用 `/api/user/self` 核对身份和额度。Bearer 仅用于本次任务，验证成功后只保存确认的用户 ID、允许的 WAF Cookie 和旧 Session 清理结果；原有 Cookie 登录及 Sub2API 的独立 Token 刷新规则继续保留。防护页、HTTP 拒绝、业务拒绝、缺失身份与真正的身份冲突分别提示。
+
+| 检查 | 结果 |
+|---|---|
+| 后端构建、源码与测试严格 TypeScript 检查 | 通过 |
+| 前端与 smoke JavaScript 语法检查 | 通过 |
+| 后端回归 | 238 / 238 通过，0 失败、0 跳过 |
+| 浏览器扩展兼容回归 | 20 / 20 通过 |
+| 新镜像容器检查 | 12 项通过 |
+| 新镜像基础网页 / 账号迁移专项 | 23 / 11 项通过，共 32 张截图 |
+| 两套网页 JavaScript 错误、禁止请求及临时容器清理错误 | 均为 0 |
+
+本轮镜像为 `checkin-assistant:any-bearer`，Linux amd64、Node.js v24.23.0、Chromium 156.0.8078.114，镜像 ID：
+
+```text
+sha256:b58c54f581903f68b7ca40aaf057ac67bd6e9865a5aff93ac6d30f287190e8f3
+```
+
+回归报告位于 `build/any-bearer-final/docker/report.json`，完整后端输出位于 `build/any-bearer-final/backend.log`。新镜像中的应用、网页、扩展和部署脚本已与本地构建逐文件核对 SHA-256。
+
+在 **2026-12-01 15:26（Asia/Shanghai）**，另用用户已保存的 Any 密码账号通过生产应用调度器执行了一次验证。真实站点登录、self 与今日签到状态查询均返回 HTTP 200，新版嵌套身份和 Bearer 已确认，最终状态为 `already_checked`。本次没有发送签到 POST，余额已同步，仅新增一条运行记录；临时 Bearer 没有写入账号凭据，旧 Cookie Session 已清理。报告仅含请求路径、状态和验证结论，不含账号密码、用户 ID 或 Token，位于 `build/any-bearer-final/live-verification.json`。
+
+本地 `127.0.0.1:8767` 预览容器已更新并恢复为 `healthy`。升级前后确认管理员哈希、原密钥、账号和加密凭据、历史日志、定时设置完全一致；真实验证后保留原账号及启用状态，新增本次结果与正常的下次执行时间。原容器和停止服务时复制的完整数据卷快照均已保留，镜像、备份容器和备份卷的定位记录在 `build/any-bearer-final/preview-upgrade.json`。
+
 ## 环境
 
 - Node.js 24.13 或更新的 24.x 版本。
 - 系统 Chrome / Chromium，用于网页测试和需要浏览器的本地模拟流程。
 - Docker，用于实际镜像、权限、健康检查与重启持久化验证。
 
-可用 `CHECKIN_BROWSER_PATH` 指定浏览器可执行文件。镜像包含自己的系统 Chromium。
+可用 `CHECKIN_BROWSER_PATH` 指定浏览器可执行文件。Windows 的网页测试应显式设置此变量，例如 PowerShell 中执行 `$env:CHECKIN_BROWSER_PATH = 'C:\Program Files\Google\Chrome\Application\chrome.exe'`。后端浏览器测试也会读取该配置，镜像包含自己的系统 Chromium。
 
 ## 构建与后端
 
@@ -44,7 +113,7 @@ npm test
 node --test browser-extension/tests/*.test.mjs
 ```
 
-后端测试覆盖管理员首次设置与登录、密码哈希、会话和来源校验；站点模板、凭据校验与任务结果；账号导入导出、代理、加密存储与调度。
+后端测试覆盖管理员首次设置与登录、密码哈希、会话和来源校验；站点模板、凭据校验与任务结果；AnyRouter 的标准签到状态与本站密码登录；账号导入导出、代理、加密存储与调度。存储测试会先关闭该临时安装的全部 SQLite 句柄，再清理目录，以适配 Windows 的文件占用规则。
 
 后端测试最多同时运行两个测试文件，控制系统浏览器启动时的资源占用；全部用例、断言和应用校验时限保持一致。
 
@@ -128,4 +197,4 @@ npm run package:web -- ./release
 
 本地模拟测试验证应用的校验、保存、任务、取消和持久化行为。实际站点的网络、WAF、凭据有效期和人工验证码可能改变运行结果；应用以当次站点响应记录成功、同步、失败或奖励未知。
 
-上述已通过结果覆盖本次 macOS arm64 本地安装、Linux arm64 容器与 Linux x64 GitHub CI。其他 CPU 架构、浏览器和服务器环境尚未据此完成验收，各次验证的环境、版本和通过数量应以该次生成的报告为准。
+2026-11-11 的历史结果覆盖 macOS arm64 本地安装、Linux arm64 容器与 Linux x64 GitHub CI；2026-12-01 的本轮结果覆盖 Windows x64 本地安装与 Chrome，以及 Docker Desktop 中的 Linux amd64 镜像。各次验证的环境、版本和通过数量以对应报告为准。

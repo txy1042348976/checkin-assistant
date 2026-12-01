@@ -189,7 +189,7 @@ async function main() {
     report.ui = await runUiSmoke({base, fixtureOrigin: fixture.origin, fixtureControl: fixture.control,
       username: USERNAME, password: PASSWORD, output: path.join(output, 'ui')});
     assert.equal(report.ui.result, 'passed');
-    mark('actual container UI/API passes manual credential entry, Agent password entry and local check-in flows');
+    mark('actual container UI/API passes builtin password login, custom Token entry and standard Any check-in flows');
 
     report.chromium = await containerNode(name, `
       import assert from 'node:assert/strict';
@@ -370,8 +370,9 @@ async function main() {
     mark('production image passes account file export, encrypted preview and duplicate-safe paused import in isolated UI');
 
     report.fixture = fixture.state;
-    assert.deepEqual(report.fixture.login_posts, {any: 2, agent: 1, sub: 1});
-    assert.deepEqual(report.fixture.checkin_posts, {any: 2, agent: 0, sub: 1});
+    assert.deepEqual(report.fixture.login_posts, {any: 3, agent: 1, sub: 1});
+    assert.deepEqual(report.fixture.checkin_posts, {any: 1, agent: 0, sub: 1});
+    assert.equal(report.fixture.status_reads.any, 3, 'restarted Any Session account queries status and skips another POST');
     assert.deepEqual(report.fixture.forbidden, []);
     report.result = 'passed';
     console.log(JSON.stringify({result: report.result, checks: report.checks.length, ui_checks: report.ui.checks.length,

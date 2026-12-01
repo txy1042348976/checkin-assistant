@@ -8,7 +8,7 @@
 
 ## 功能
 
-- 多站点账号管理，支持手填 Session / 登录 Token，以及 AgentRouter 本站账号密码。
+- AnyRouter、AgentRouter 使用本站用户名或邮箱与密码，后台自动登录；自定义站点支持 Session / 登录 Token 或账号密码。
 - 后台定时运行与手动签到，关闭网页后任务继续执行。
 - 余额、签到结果、每日额度趋势与运行日志；USD、CNY 和站点积分分别统计。
 - 密码加密的账号导入与导出，也可使用普通 JSON；导入先预览，重复账号自动跳过。
@@ -37,17 +37,18 @@ docker compose ps
 
 | 站点 / 方式 | 需要填写 | 后台行为 |
 |---|---|---|
-| AnyRouter | 本站 `session` Cookie、站内用户 ID | 身份校验、查询余额与签到 |
-| AgentRouter，账号密码 | 本站用户名或邮箱、站内密码 | 在任务中登录，查询余额并核对签到结果 |
-| AgentRouter，Session | 本站 `session` Cookie、站内用户 ID | 查询并同步余额 |
+| AnyRouter | 本站用户名或邮箱、站内密码 | 自动登录并核对身份，查询今日签到状态，未签到时提交标准 New API 签到 |
+| AgentRouter | 本站用户名或邮箱、站内密码 | 自动登录，查询余额并核对当次登录的签到结果 |
 | Sub2API | 本站登录 Token、用户 ID，可选刷新 Token | 查询余额、签到及必要的 Token 刷新 |
 | 自定义站点 | 按所选模板填写 Session / Token 或账号密码 | 使用配置的身份、余额和签到接口 |
 
-Session 与用户 ID 在原站登录后获取：在浏览器开发者工具 **Application → Cookies** 复制该站 `session` 的原值，在 **Local Storage → user** 查看 `id`。Sub2API 通常使用 **Local Storage → auth_token** 和 `user.id`。只填写字段值；原站的模型 API Key、GitHub / LinuxDO 密码不能替代站点登录凭据。
+AnyRouter 和 AgentRouter 新增账号时只填写**原站本站用户名或邮箱与密码**，无需手工复制 Session Cookie 或用户 ID。后台在任务中登录，兼容站点签发的 Session Cookie 或新版 New API 的 Bearer Token，并核对登录身份与用户资料；新版 Bearer Token 仅用于本次任务，不写入账号凭据。账号密码先加密保存，运行时验证。通过 GitHub / LinuxDO 注册但尚未设置本站密码的用户，先在原站设置本站密码；不要填写 GitHub / LinuxDO 密码或模型 API Key。网页的「打开原站」可在独立页面打开该站登录页。
 
-网页会打开原站的独立登录页，登录完成后由你手工填写凭据，无需浏览器扩展。Session 保存前只读校验身份与余额；账号密码先加密保存，在运行任务时验证登录。
+AnyRouter 使用标准 `/api/user/checkin`：先查询当前月份的 `checked_in_today`，今日已签到则跳过提交，未签到才发送一次签到请求。**余额已同步与签到成功分别记录。** AgentRouter 只有当次登录响应明确返回 `checked_in === true` 才记为签到成功。无法确认的奖励显示未知。
 
-**余额已同步与签到成功分别记录。** AgentRouter 的 Session 方式只同步余额；账号密码方式只有当次登录响应明确返回 `checked_in === true` 才记为签到成功。无法确认的奖励显示未知。服务器网络、站点防护和凭据有效期可能影响运行，具体原因会显示在日志中。
+已有 Session 账号和账号备份继续兼容，不会自动转换或删除；可在编辑账号时改用本站账号密码。旧 AgentRouter Session 账号仍只同步余额。
+
+自定义站点需要 Session 时，在原站登录后通过开发者工具 **Application → Cookies** 复制该站 `session` 的原值，在 **Local Storage → user** 查看 `id`；Sub2API 通常使用 **Local Storage → auth_token** 和 `user.id`，可选刷新 Token。只填写字段值。Session 方式保存前只读核对身份与余额，无需浏览器扩展。服务器网络、站点防护和人工验证码可能影响校验或任务，具体原因会显示在日志中。
 
 ## 账号导入与导出
 
@@ -73,7 +74,7 @@ CHECKIN_HOST=127.0.0.1 CHECKIN_PUBLIC_URL=http://127.0.0.1:8765 npm start
 
 应用为单管理员、单进程服务。默认数据目录为 `data/`，Docker 内为 `/data`，其中包含 `checkin-assistant.db` 与 `secret.key`。**备份和迁移时必须一起保存数据库和密钥**；丢失密钥将无法解密站点凭据。升级前停止服务并备份完整数据目录，不让多个应用进程同时写同一个数据库。
 
-Docker 镜像包含系统无头 Chromium，用于公开站点探测、必要的只读身份校验与后台任务。原站登录使用用户自己的浏览器，服务器校验与任务使用服务器网络。每个账号可选择直连或独立代理；容器中的 `127.0.0.1` 指容器本身，访问宿主机代理可使用 `host.docker.internal`。
+Docker 镜像包含系统无头 Chromium，用于公开站点探测、必要的只读身份校验与后台任务。AnyRouter、AgentRouter 的本站密码登录由服务器自动执行；自定义站点手填 Session / Token 时在自己的浏览器获取凭据。服务器校验与任务使用服务器网络。每个账号可选择直连或独立代理；容器中的 `127.0.0.1` 指容器本身，访问宿主机代理可使用 `host.docker.internal`。
 
 ## 开发与验证
 

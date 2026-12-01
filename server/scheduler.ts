@@ -65,7 +65,15 @@ export class Scheduler {
       const result = await this.engine.run(row, this.store.credentials(row), Boolean(row.has_snapshot));
       const session = result._session_update; delete result._session_update;
       this.store.transaction(() => {
-        if (session) this.store.patch(id, { encrypted: this.store.encryptCredentials({ ...this.store.credentials(this.store.account(id) || row), ...session }) });
+        if (session) {
+          const credentials = { ...this.store.credentials(this.store.account(id) || row), ...session };
+          // A password login may use an in-memory Bearer token while
+          // deliberately returning `session: undefined`. Remove an older
+          // Cookie session explicitly; JSON serialization would otherwise
+          // omit the undefined key and leave that credential on disk.
+          if (Object.hasOwn(session, 'session') && session.session === undefined) delete credentials.session;
+          this.store.patch(id, { encrypted: this.store.encryptCredentials(credentials) });
+        }
         this.store.finishRun(runId, id, result, trigger);
       });
     } catch {

@@ -73,16 +73,16 @@ OpenResty 若运行在隔离的 Docker bridge 网络中，其中的 `127.0.0.1` 
 
 | 站点 | 推荐填写 |
 |---|---|
-| AnyRouter | 本站 `session` Cookie 与站内用户 ID |
-| AgentRouter | 本站用户名或邮箱与站内密码；也可填 Session 与用户 ID |
+| AnyRouter | 本站用户名或邮箱与站内密码 |
+| AgentRouter | 本站用户名或邮箱与站内密码 |
 | Sub2API | 本站登录 Token 与用户 ID，可选本站刷新 Token |
 | 自定义站点 | 按所选 New API / Sub2API / 余额模板填写 |
 
-在自己的浏览器登录原站，用开发者工具复制本站 `session` Cookie 及 Local Storage 中 `user.id`；Sub2API 通常使用 `auth_token` 与 `user.id`。网页的「打开原站」在独立页面打开登录页，完成后手工填写凭据。
+AnyRouter 和 AgentRouter 新增账号只填写原站本站用户名或邮箱与密码，无需手工复制 Session Cookie 或用户 ID。凭据先加密保存，运行任务时由后台登录并自动取得站点 Session Cookie 或新版 New API 的 Bearer Token，再核对用户身份；新版 Bearer Token 仅留在本次任务内存中，身份验证成功后清理旧 Cookie Session。通过 GitHub / LinuxDO 注册但尚无本站密码的用户，先在原站设置本站密码，不要填写第三方账号密码。网页的「打开原站」在独立页面打开原站登录页。
 
-Session 方式保存前只读核对身份与余额，不执行登录或签到。账号密码方式先加密保存，在任务运行时验证登录。通过第三方登录注册、尚无站内密码的账号，可使用 Session，或先在原站设置密码。
+AnyRouter 先查询标准 `/api/user/checkin?month=YYYY-MM` 的今日签到状态，已签则跳过提交，未签才向 `/api/user/checkin` 提交一次。AgentRouter 只有当次登录响应明确确认签到时才记为签到成功。余额同步和奖励未知不会显示为已领取奖励。
 
-AgentRouter 的 Session 方式只同步余额；账号密码方式只有当次登录响应明确确认签到时才记为签到成功。余额同步和奖励未知不会显示为已领取奖励。服务器出口、站点防护与人工验证码可能影响校验和后续任务，具体原因在运行日志中查看。
+旧 Session 账号及账号备份继续兼容，可在编辑中改为本站账号密码；旧 AgentRouter Session 方式仍只同步余额。自定义站点仍可使用手填 Session / Token：在自己的浏览器登录原站，用开发者工具复制本站 `session` Cookie 及 Local Storage 中 `user.id`；Sub2API 通常使用 `auth_token` 与 `user.id`，可选刷新 Token。手填 Session 保存前只读核对身份与余额，不执行登录或签到。服务器出口、站点防护与人工验证码可能影响任务，具体原因在运行日志中查看。
 
 每个账号可设置执行间隔与代理。服务器任务使用服务器网络；容器内的 `127.0.0.1` 指容器本身，宿主机代理可使用 `host.docker.internal:端口`，并允许容器访问。
 
