@@ -702,6 +702,49 @@ export async function runUiSmoke({base, fixtureOrigin, fixtureControl = fixtureO
     assert.deepEqual((await syncApi()).accounts, beforeDistributionScenario.accounts, 'display-only distribution scenario preserves fixture accounts');
     mark('provider distribution includes filtered, unknown and inactive-site accounts and reports counts across currencies');
 
+    const beforeCalendarScenario = await syncApi();
+    const yesterday = new Date(Date.now() - 86400000).toISOString();
+    const calendarBootstrap = async route => {
+      const response = await route.fetch();
+      await route.fulfill({response, json: {...beforeCalendarScenario,
+        accounts: [
+          {...beforeCalendarScenario.accounts[0], id: 991, name: '跨日 · 今日待运行', status: 'not_run', last_run: yesterday},
+          {...beforeCalendarScenario.accounts[0], id: 992, name: '当日 · 已签到', status: 'already_checked', last_run: new Date().toISOString()},
+          {...beforeCalendarScenario.accounts[0], id: 993, name: '当日 · 执行中', status: 'running', last_run: yesterday},
+        ],
+        runs: [{id: 994, account_id: 991, account_name: '跨日 · 历史记录', provider: 'anyrouter',
+          status: 'already_checked', trigger: 'manual', started_at: yesterday, reward: 0,
+          message: '原站确认当日已签到。', currency: 'USD'}],
+        stats: {...beforeCalendarScenario.stats, today_completed: 1},
+      }});
+    };
+    await page.route('**/api/bootstrap', calendarBootstrap);
+    try {
+      await page.reload({waitUntil: 'networkidle'}); await visible('#overview-accounts');
+      const pending = page.locator('#overview-accounts tbody tr').filter({hasText: '跨日 · 今日待运行'});
+      assert.equal(await pending.locator('.status-badge').innerText(), '今日未运行');
+      assert.equal(await pending.locator('[data-action="run"]').isEnabled(), true);
+      const current = page.locator('#overview-accounts tbody tr').filter({hasText: '当日 · 已签到'});
+      assert.equal(await current.locator('.status-badge').innerText(), '已签到');
+      const running = page.locator('#overview-accounts tbody tr').filter({hasText: '当日 · 执行中'});
+      assert.equal(await running.locator('.status-badge').innerText(), '执行中');
+      assert.equal(await running.locator('[data-action="run"]').isDisabled(), true);
+      assert.equal(await page.locator('.recent-item .status-badge').innerText(), '已签到');
+      await page.locator('.recent-item[data-id="994"]').click();
+      await visible('.log-detail-grid');
+      assert.equal(await page.locator('.log-detail-grid .status-badge').innerText(), '已签到');
+      await page.locator('#modal [data-action="close"]').first().click();
+      await page.locator('.nav-item[data-view="logs"]').click();
+      assert.equal(await page.locator('.logs-panel .status-badge').innerText(), '已签到');
+      assert.equal(await page.getByText('今日已签到', {exact: true}).count(), 0);
+    } finally {
+      await page.unroute('**/api/bootstrap', calendarBootstrap);
+      await page.goto(`${base}/#overview`, {waitUntil: 'networkidle'});
+    }
+    const afterCalendarScenario = await syncApi();
+    for (const field of ['accounts', 'runs', 'settings']) assert.deepEqual(afterCalendarScenario[field], beforeCalendarScenario[field], `calendar display preserves ${field}`);
+    mark('account calendar displays pending today without relabeling historical check-ins or enabling a running task');
+
     const originalAmounts = (await syncApi()).amounts;
     const currencyScenarios = [
       { unit: 'CNY', balance: 234.5, reward: 1.75, balanceText: '¥234.50', rewardText: '¥1.75' },

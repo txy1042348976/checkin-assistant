@@ -170,6 +170,61 @@ test('public account responses omit all credentials including authentication emb
   assert.equal(String(f.store.db.prepare('SELECT encrypted FROM accounts WHERE id=?').get(id)!.encrypted).includes('fixture-private-session'), false);
 });
 
+test('completed accounts become pending on the next local day without rewriting balances, credentials or history', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-01T15:59:59Z') });
+  const f = fixture(t);
+  for (const status of ['success', 'already_checked', 'synced'] as const) {
+    const id = f.add({ name: status, enabled: status !== 'already_checked' });
+    const run = f.store.beginRun(f.store.account(id)!, 'manual');
+    f.store.finishRun(run, id, { status, message: '上次运行的实际结果', reward: 0,
+      after_balance: 42, used_quota: 8, total_quota: 50 });
+    assert.equal(f.store.publicAccount(f.store.account(id)!).status, status);
+  }
+  const storedAccounts = f.store.accounts(), storedRuns = f.store.runs();
+  assert.equal(f.store.dashboard().stats.today_completed, 3);
+  t.mock.timers.setTime(Date.parse('2026-12-01T16:00:00Z'));
+  const dashboard = f.store.dashboard();
+  assert.equal(dashboard.stats.today_completed, 0);
+  for (const account of dashboard.accounts) {
+    const previous = storedAccounts.find(row => row.id === account.id)!;
+    assert.equal(account.status, 'not_run'); assert.match(account.last_message, /今日尚未运行/);
+    assert.equal(account.last_run, previous.last_run); assert.equal(account.next_run, previous.next_run);
+    assert.equal(account.balance, 42); assert.equal(account.used_quota, 8);
+    assert.equal(account.enabled, Boolean(previous.enabled));
+  }
+  assert.deepEqual(f.store.accounts(), storedAccounts, 'a display projection must not rewrite stored accounts or encrypted credentials');
+  assert.deepEqual(f.store.runs(), storedRuns, 'historical results and their messages keep their original meaning');
+});
+
+for (const entry of [
+  { timezone: 'Asia/Shanghai', now: '2026-12-01T16:00:00Z', lastRun: '2026-12-01T15:59:59Z', expected: 'not_run' },
+  { timezone: 'Asia/Shanghai', now: '2026-12-02T00:30:00Z', lastRun: '2026-12-01T17:00:00Z', expected: 'already_checked' },
+  { timezone: 'America/Los_Angeles', now: '2026-12-02T00:30:00Z', lastRun: '2026-12-01T23:00:00Z', expected: 'already_checked' },
+  { timezone: 'America/Los_Angeles', now: '2026-12-02T08:00:00Z', lastRun: '2026-12-02T07:59:59Z', expected: 'not_run' },
+  { timezone: 'UTC', now: '2026-12-02T00:00:00Z', lastRun: '2026-12-01T23:59:59Z', expected: 'not_run' },
+  { timezone: 'Asia/Shanghai', now: '2026-12-31T16:00:00Z', lastRun: '2026-12-31T15:59:59Z', expected: 'not_run' },
+]) test(`account completion follows ${entry.timezone} calendar at ${entry.now}`, t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(entry.now) });
+  const f = fixture(t, entry.timezone), id = f.add();
+  f.store.patch(id, { status: 'already_checked', last_run: entry.lastRun, last_message: '原站确认当日已签到' });
+  const account = f.store.publicAccount(f.store.account(id)!);
+  assert.equal(account.status, entry.expected); assert.equal(account.last_run, entry.lastRun);
+  if (entry.expected === 'already_checked') assert.equal(account.last_message, '原站确认当日已签到');
+  assert.equal(f.store.account(id)!.status, 'already_checked');
+});
+
+test('a local date change preserves queued, running, exceptional and never-run account states', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-02T00:30:00Z') });
+  const f = fixture(t), neverRun = f.add();
+  assert.equal(f.store.publicAccount(f.store.account(neverRun)!).status, 'idle');
+  for (const status of ['queued', 'running', 'failed', 'manual_required', 'interrupted', 'idle', 'not_run'] as const) {
+    const id = f.add({ name: status });
+    f.store.patch(id, { status, last_run: '2026-11-01T00:00:00Z', last_message: '仍需保留的任务说明' });
+    const account = f.store.publicAccount(f.store.account(id)!);
+    assert.equal(account.status, status); assert.equal(account.last_message, '仍需保留的任务说明');
+  }
+});
+
 test('account edits preserve or replace authorization caches deliberately and guard active/provider changes', t => {
   const f = fixture(t), id = f.add({ enabled: false, login_via: 'github', oauth_cookies: [{ name: 'upstream', value: 'private-cache', domain: '.github.com', path: '/' }] });
   const input: AccountInput = { name: 'edited', provider: 'anyrouter', auth_mode: 'session', enabled: false, interval_hours: 12, replace_credentials: false };

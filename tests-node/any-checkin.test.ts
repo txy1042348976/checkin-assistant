@@ -168,6 +168,54 @@ test('HTTP 400 duplicate exception requires the standard protocol, JSON content 
   assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter, { ...reply, status: 500 }).status, 'failed');
 });
 
+for (const httpStatus of [200, 400]) {
+  test(`Any duplicate recognition rejects negative, failed, historical and malformed messages (HTTP ${httpStatus})`, () => {
+    const reply = (body: unknown, contentType = 'application/json') => ({ status: httpStatus,
+      headers: { 'content-type': contentType }, body, text: '' });
+    for (const message of ['签到失败，请勿重复签到', '您尚未签到，请勿重复签到', '请勿重复签到',
+      'not already checked in today', 'not already signed in today', 'already checked in yesterday',
+      '昨日已签到', '昨天已经签到过了', '今日未签到，昨天已签到', '已签到状态查询失败']) {
+      assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter, reply({ success: false, message })).status, 'failed', message);
+    }
+    for (const body of [{ message: '今日已签到' }, { success: 'false', message: '今日已签到' }]) {
+      assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter, reply(body)).status, 'failed');
+    }
+    assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter,
+      reply({ success: false, message: '今日已签到' }, 'text/plain')).status, 'failed');
+  });
+}
+
+test('Any affirmative duplicate messages retain standard JSON semantics', () => {
+  for (const httpStatus of [200, 400]) {
+    for (const message of ['今日已签到，请勿重复签到', '今天已经签到过了', '已经签到',
+      'already checked', 'already checked in today', 'You have already signed in today.']) {
+      assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter, { status: httpStatus,
+        headers: { 'content-type': 'application/json' }, body: { success: false, message }, text: '' }).status,
+      'already_checked', message);
+    }
+  }
+  assert.equal(classifyCheckinResponse(PROVIDERS.anyrouter, { status: 200,
+    headers: { 'content-type': 'application/json' }, body: { success: true, message: '今日已签到' }, text: '' }).status,
+  'success', 'a successful POST is a new confirmation, not a skipped duplicate');
+});
+
+for (const httpStatus of [200, 400]) {
+  test(`Any duplicate POST cannot override a fresh explicit not-checked status (HTTP ${httpStatus})`, async t => {
+    const f = await fixture(t, { states: [{ body: status(false) }, { body: status(false) }],
+      post: { status: httpStatus, body: { success: false, message: '今日已签到，请勿重复签到' } },
+      selves: [{ body: user() }, { body: user() }] });
+    const result = await f.engine.run(row(), credentials());
+    assert.equal(result.status, 'failed'); assert.equal(result.reward, null);
+    assert.equal(result.before_balance, 50); assert.equal(result.after_balance, 50);
+    assert.match(result.message, /冲突/); assert.match(result.message, /停止自动重试/);
+    assert.equal(result._session_update?.api_user, '7');
+    assert.deepEqual(f.observed.map(call => [call.path, call.method]), [
+      ['/api/user/login', 'POST'], ['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'],
+      ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET'],
+    ]);
+  });
+}
+
 test('Any lost check-in response never retries login, the new check-in POST or the old endpoint', async t => {
   const f = await fixture(t, { post: { disconnect: true } });
   const result = await f.engine.run(row(), credentials());

@@ -271,9 +271,14 @@ export class Store {
 
   publicAccount(row: AccountRow): PublicAccount {
     const proxy = this.credentials(row).proxy;
+    const lastRun = row.last_run ? new Date(row.last_run) : null;
+    // Completion belongs to its local calendar day; leave stored results and
+    // history intact while the account waits for today's first run.
+    const previousDay = ['success', 'already_checked', 'synced'].includes(row.status)
+      && lastRun !== null && Number.isFinite(lastRun.getTime()) && this.localDate(lastRun) < this.localDate(new Date());
     return { id: row.id, name: row.name, provider: row.provider, auth_mode: row.auth_mode,
-      enabled: Boolean(row.enabled), status: row.status, last_run: row.last_run, next_run: row.next_run,
-      last_message: row.last_message, balance: row.balance, used_quota: row.used_quota,
+      enabled: Boolean(row.enabled), status: previousDay ? 'not_run' : row.status, last_run: row.last_run, next_run: row.next_run,
+      last_message: previousDay ? '今日尚未运行；上次运行结果请查看运行记录。' : row.last_message, balance: row.balance, used_quota: row.used_quota,
       interval_hours: row.interval_hours, login_via: row.login_via ?? null,
       proxy: publicProxySnapshot(proxy),
       currency: this.providers[row.provider]?.currency ?? 'USD' };

@@ -208,6 +208,24 @@ test('modern New API unknown status never permits a Bearer-authenticated check-i
   assertNoBearerPersistence(result);
 });
 
+for (const httpStatus of [200, 400]) {
+  test(`modern New API rejects a duplicate claim contradicted by fresh Bearer-authenticated status (HTTP ${httpStatus})`, async t => {
+    const f = await fixture(t, { state: { body: state(false) },
+      post: { status: httpStatus, body: { success: false, message: '今日已签到，请勿重复签到' } } });
+    const result = await f.engine.run(account(), credentials());
+    assert.equal(result.status, 'failed'); assert.equal(result.reward, null);
+    assert.match(result.message, /冲突/); assert.match(result.message, /停止自动重试/);
+    assert.deepEqual(f.business().map(call => [call.path, call.method]), [
+      ['/api/user/login', 'POST'], ['/api/user/self', 'GET'], ['/api/user/checkin', 'GET'],
+      ['/api/user/checkin', 'POST'], ['/api/user/checkin', 'GET'], ['/api/user/self', 'GET'],
+    ]);
+    for (const call of f.business().slice(1)) {
+      assert.equal(call.bearer, `Bearer ${TOKEN}`); assert.equal(call.user, '7');
+    }
+    assertNoBearerPersistence(result);
+  });
+}
+
 test('modern New API lost check-in response does not replay login, check-in, or the old endpoint', async t => {
   const f = await fixture(t, { post: { disconnect: true } });
   const result = await f.engine.run(account(), credentials());

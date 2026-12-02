@@ -705,17 +705,25 @@ async function readCheckinStatus(client: JobClient, provider: Provider, id: stri
   return { response, checked: stats && typeof stats.checked_in_today === 'boolean' ? stats.checked_in_today : undefined };
 }
 
+/** Match a complete affirmative daily result; warnings and historical mentions are not evidence. */
+function alreadyCheckedMessage(value: string): boolean {
+  const message = value.trim();
+  return /^(?:您|你)?(?:今日|今天)?(?:已经|已)签到(?:过)?(?:了)?(?:[，,。.!！;；]\s*(?:(?:请勿|请不要)重复签到|(?:请)?明[天日]再来(?:签到)?))?[。.!！]*$/u.test(message)
+    || /^(?:(?:you have|you've)\s+)?already (?:checked(?:[ -]in)?|signed(?:[ -]in)?)(?: today)?(?:[,;.!]\s*(?:please )?(?:do not|don't) (?:check in|sign in) again)?[.!]*$/i.test(message);
+}
+
 export function classifyCheckinResponse(provider: Provider, response: SiteReply): Pick<RunResult, 'status' | 'message' | 'reward'> {
   if (guardedResponse(response)) return { status: 'manual_required', message: '站点要求人工验证，请在自己的浏览器中处理后重试。' };
   const body = response.body;
   const message = isRecord(body) ? typeof body.msg === 'string' ? body.msg : typeof body.message === 'string' ? body.message : '' : '';
-  const alreadyChecked = /已经签到|已签到|重复签到|already checked|already signed/i.test(message);
+  const alreadyChecked = isJsonContentType(response.headers['content-type']) && alreadyCheckedMessage(message)
+    && (provider.template !== 'newapi' || isRecord(body) && body.success === false);
   if (response.status === 400 && provider.template === 'newapi' && isJsonContentType(response.headers['content-type'])
     && isRecord(body) && body.success === false && alreadyChecked) {
     return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
   }
   if (response.status !== 200) return { status: [401, 403, 429].includes(response.status) ? 'manual_required' : 'failed', message: `站点返回 HTTP ${response.status}，尚未确认签到结果。` };
-  if (!isRecord(body)) return { status: 'failed', message: '签到接口返回内容无效，请检查接口配置或站点防护。' };
+  if (!isJsonContentType(response.headers['content-type']) || !isRecord(body)) return { status: 'failed', message: '签到接口返回内容无效，请检查接口配置或站点防护。' };
   const reason = body.reason ?? body.code;
   if (isSub2API(provider) && reason === 'CHECK_IN_ALREADY_DONE') return { status: 'already_checked', message: '站点确认今日已签到。', reward: 0 };
   if (isSub2API(provider) && ['CHECK_IN_CAPTCHA_REQUIRED', 'CHECK_IN_DISABLED'].includes(String(reason))) return { status: 'manual_required', message: '站点要求人工验证或尚未开放签到，请在官网处理。' };
@@ -946,7 +954,12 @@ export class CheckinEngine {
       if (statusPath && ['success', 'already_checked'].includes(result.status)) {
         try {
           const state = await readCheckinStatus(client, provider, id, statusPath);
-          if (state.checked !== true) result.message += ' 签到状态暂未同步，保留接口已确认的结果。';
+          if (result.status === 'already_checked' && state.checked === false) {
+            // A duplicate rejection did not complete this submission. Do not
+            // present it as completed when the site's fresh status disagrees.
+            result.status = 'failed'; result.reward = null;
+            result.message = '签到接口提示已签到，但复查明确显示今日未签到，站点结果存在冲突；尚未确认签到完成，已停止自动重试，请到原站核对。';
+          } else if (state.checked !== true) result.message += ' 签到状态暂未同步，保留接口已确认的结果。';
         } catch { result.message += ' 签到状态暂未读取，保留接口已确认的结果。'; }
       }
       try {
